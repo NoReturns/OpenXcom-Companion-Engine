@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-15.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -36,6 +41,16 @@ private:
 	BattleUnit *_unit, *_target;
 	BattleItem *_item;
 	bool _initialized;
+
+	static bool companionExecutePsiAttack(
+		BattlescapeGame *parent,
+		BattleAction action,
+		BattleActionType actionType,
+		const char *invalidActionLabel,
+		std::string *rejectReason,
+		int *tuSpentOut,
+		bool *psychicSucceededOut);
+
 public:
 	/// Creates a new PsiAttack state.
 	PsiAttackBState(BattlescapeGame *parent, BattleAction action);
@@ -47,6 +62,25 @@ public:
 	void think();
 	/// Attempts a panic or mind control action.
 	void psiAttack();
+
+	/**
+	 * Headless Companion panic (M1-WP10): preflight, native psiAttack, TU spend.
+	 * psychicSucceededOut is set from native outcome; never leaks hidden alien stats.
+	 */
+	static bool companionExecutePanic(
+		BattlescapeGame *parent,
+		BattleAction action,
+		std::string *rejectReason,
+		int *tuSpentOut,
+		bool *psychicSucceededOut);
+
+	/// Headless Companion mind control (M1-WP10 S2b): same preflight/TU path as panic.
+	static bool companionExecuteMindControl(
+		BattlescapeGame *parent,
+		BattleAction action,
+		std::string *rejectReason,
+		int *tuSpentOut,
+		bool *psychicSucceededOut);
 
 };
 

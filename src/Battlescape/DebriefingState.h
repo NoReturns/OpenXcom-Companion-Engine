@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-15.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -56,8 +61,11 @@ struct RecoveryItem { std::string name; int value; };
  * Debriefing screen shown after a Battlescape
  * mission that displays the results.
  */
+class CompanionBattleAarDebriefAccess;
+
 class DebriefingState : public State
 {
+	friend class CompanionBattleAarDebriefAccess;
 private:
 	typedef std::pair<std::string, UnitStats> SoldierStatsEntry;
 

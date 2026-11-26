@@ -1,3 +1,6 @@
+// Open X-Com Companion modification, 2026-11-26.
+// Keep renderer log locations relative to the engine source tree.
+#line 1 "Engine/Screen.cpp"
 /*
  * Copyright 2010-2016 OpenXcom Developers.
  *

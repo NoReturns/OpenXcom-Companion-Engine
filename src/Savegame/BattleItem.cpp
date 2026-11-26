@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-08.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -324,6 +329,11 @@ bool BattleItem::occupiesSlot(int x, int y, BattleItem *item) const
 {
 	if (item == this)
 		return false;
+	// Nested ammunition (loaded in a weapon) has no inventory slot; it does not occupy a grid cell.
+	if (_inventorySlot == 0)
+	{
+		return false;
+	}
 	if (_inventorySlot->getType() == INV_HAND)
 		return true;
 	if (item == 0)

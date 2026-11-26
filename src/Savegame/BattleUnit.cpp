@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-09.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -1568,6 +1573,16 @@ int BattleUnit::getAccuracyModifier(BattleItem *item)
 		}
 	}
 	return std::max(10, 25 * _health / getBaseStats()->health + 75 + -10 * wounds);
+}
+
+/**
+ * Firing stat for the inventory accuracy readout.
+ * Uses the same health/fatal-wound modifier as combat, without weapon-specific arm wounds.
+ * @return Displayed firing accuracy (0–100 scale).
+ */
+int BattleUnit::getInventoryDisplayedFiringAccuracy()
+{
+	return getBaseStats()->firing * getAccuracyModifier() / 100;
 }
 
 /**

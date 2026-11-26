@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-04 through 2026-11-08.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -28,6 +33,7 @@
 #include "../Interface/NumberText.h"
 #include "../Engine/Font.h"
 #include "../Engine/Language.h"
+#include "../Engine/CompanionRelayPublicationFreshnessCore.h"
 #include "../Engine/Options.h"
 #include "../Savegame/SavedGame.h"
 #include "../Savegame/SavedBattleGame.h"
@@ -41,9 +47,46 @@
 #include "../Savegame/Tile.h"
 #include "PrimeGrenadeState.h"
 #include "../Engine/Screen.h"
+#include "../Engine/CompanionTacticalAuthorityCore.h"
 
 namespace OpenXcom
 {
+
+namespace
+{
+
+void noteCompanionTacticalInventoryMutation(bool tuMode, BattleUnit *unit)
+{
+	if (!tuMode || unit == 0 || unit->getFaction() != FACTION_PLAYER)
+	{
+		return;
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+}
+
+bool warnCompanionInventoryMutationDenied(Game *game, BattleUnit *unit, WarningMessage *warning)
+{
+	if (game == 0 || unit == 0 || warning == 0)
+	{
+		return false;
+	}
+	SavedBattleGame *battle = game->getSavedGame()->getSavedBattle();
+	if (battle == 0)
+	{
+		return false;
+	}
+	std::string controlJson;
+	CompanionTacticalAuthorityCore::tryReadRelayControlJsonFromSnapshotEnvironment(&controlJson);
+	if (CompanionTacticalAuthorityCore::humanPlayerOrderPermitted(
+		game->getSavedGame(), battle, unit, controlJson))
+	{
+		return false;
+	}
+	warning->showMessage(game->getLanguage()->getString("STR_COMPANION_MOVEMENT_DENIED"));
+	return true;
+}
+
+} // namespace
 
 /**
  * Sets up an inventory with the specified size and position.
@@ -529,6 +572,11 @@ void Inventory::mouseClick(Action *action, State *state)
 				{
 					if ((SDL_GetModState() & KMOD_CTRL))
 					{
+						if (warnCompanionInventoryMutationDenied(_game, _selUnit, _warning))
+						{
+							InteractiveSurface::mouseClick(action, state);
+							return;
+						}
 						RuleInventory *newSlot = _game->getMod()->getInventory("STR_GROUND", true);
 						std::string warning = "STR_NOT_ENOUGH_SPACE";
 						bool placed = false;
@@ -588,6 +636,7 @@ void Inventory::mouseClick(Action *action, State *state)
 							{
 								placed = true;
 								moveItem(item, newSlot, 0, 0);
+								noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 								_game->getMod()->getSoundByDepth(_depth, Mod::ITEM_DROP)->play();
 								arrangeGround(false);
 							}
@@ -604,6 +653,11 @@ void Inventory::mouseClick(Action *action, State *state)
 					}
 					else
 					{
+						if (warnCompanionInventoryMutationDenied(_game, _selUnit, _warning))
+						{
+							InteractiveSurface::mouseClick(action, state);
+							return;
+						}
 						setSelectedItem(item);
 						if (item->getFuseTimer() >= 0)
 						{
@@ -616,6 +670,11 @@ void Inventory::mouseClick(Action *action, State *state)
 		// Drop item
 		else
 		{
+			if (warnCompanionInventoryMutationDenied(_game, _selUnit, _warning))
+			{
+				InteractiveSurface::mouseClick(action, state);
+				return;
+			}
 			int x = _selection->getX() + (RuleInventory::HAND_W - _selItem->getRules()->getInventoryWidth()) * RuleInventory::SLOT_W/2 + RuleInventory::SLOT_W/2,
 				y = _selection->getY() + (RuleInventory::HAND_H - _selItem->getRules()->getInventoryHeight()) * RuleInventory::SLOT_H/2 + RuleInventory::SLOT_H/2;
 			RuleInventory *slot = getSlotInPosition(&x, &y);
@@ -637,6 +696,7 @@ void Inventory::mouseClick(Action *action, State *state)
 						if (!_tu || _selUnit->spendTimeUnits(_selItem->getSlot()->getCost(slot)))
 						{
 							moveItem(_selItem, slot, x, y);
+							noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 							if (slot->getType() == INV_GROUND)
 							{
 								_stackLevel[x][y] += 1;
@@ -654,6 +714,7 @@ void Inventory::mouseClick(Action *action, State *state)
 						if (!_tu || _selUnit->spendTimeUnits(_selItem->getSlot()->getCost(slot)))
 						{
 							moveItem(_selItem, slot, item->getSlotX(), item->getSlotY());
+							noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 							_stackLevel[item->getSlotX()][item->getSlotY()] += 1;
 							setSelectedItem(0);
 							_game->getMod()->getSoundByDepth(_depth, Mod::ITEM_DROP)->play();
@@ -691,6 +752,7 @@ void Inventory::mouseClick(Action *action, State *state)
 							moveItem(_selItem, 0, 0, 0);
 							item->setAmmoItem(_selItem);
 							_selItem->moveToOwner(0);
+							noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 							setSelectedItem(0);
 							_game->getMod()->getSoundByDepth(_depth, Mod::ITEM_RELOAD)->play();
 							if (item->getSlot()->getType() == INV_GROUND)
@@ -721,6 +783,7 @@ void Inventory::mouseClick(Action *action, State *state)
 						if (!_tu || _selUnit->spendTimeUnits(_selItem->getSlot()->getCost(slot)))
 						{
 							moveItem(_selItem, slot, item->getSlotX(), item->getSlotY());
+							noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 							_stackLevel[item->getSlotX()][item->getSlotY()] += 1;
 							setSelectedItem(0);
 							_game->getMod()->getSoundByDepth(_depth, Mod::ITEM_DROP)->play();
@@ -757,6 +820,11 @@ void Inventory::mouseClick(Action *action, State *state)
 							BattleType itemType = item->getRules()->getBattleType();
 							if (BT_GRENADE == itemType || BT_PROXIMITYGRENADE == itemType)
 							{
+								if (warnCompanionInventoryMutationDenied(_game, _selUnit, _warning))
+								{
+									InteractiveSurface::mouseClick(action, state);
+									return;
+								}
 								if (item->getFuseTimer() == -1)
 								{
 									// Prime that grenade!
@@ -770,6 +838,11 @@ void Inventory::mouseClick(Action *action, State *state)
 								}
 								else
 								{
+									if (warnCompanionInventoryMutationDenied(_game, _selUnit, _warning))
+									{
+										InteractiveSurface::mouseClick(action, state);
+										return;
+									}
 									_warning->showMessage(_game->getLanguage()->getString("STR_GRENADE_IS_DEACTIVATED"));
 									item->setFuseTimer(-1);  // Unprime the grenade
 									arrangeGround(false);
@@ -809,6 +882,10 @@ bool Inventory::unload()
 	{
 		return false;
 	}
+	if (warnCompanionInventoryMutationDenied(_game, _selUnit, _warning))
+	{
+		return false;
+	}
 
 	// Item must be loaded
 	if (_selItem->getAmmoItem() == 0 && !_selItem->getRules()->getCompatibleAmmo()->empty())
@@ -837,6 +914,7 @@ bool Inventory::unload()
 		moveItem(_selItem, _game->getMod()->getInventory("STR_RIGHT_HAND", true), 0, 0);
 		_selItem->moveToOwner(_selUnit);
 		_selItem->setAmmoItem(0);
+		noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 		setSelectedItem(0);
 	}
 	else
@@ -968,6 +1046,7 @@ bool Inventory::fitItem(RuleInventory *newSlot, BattleItem *item, std::string &w
 				{
 					placed = true;
 					moveItem(item, newSlot, x2, y2);
+					noteCompanionTacticalInventoryMutation(_tu, _selUnit);
 					_game->getMod()->getSoundByDepth(_depth, Mod::ITEM_DROP)->play();
 					drawItems();
 				}

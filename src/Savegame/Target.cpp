@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-08.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -21,6 +26,7 @@
 #include "SerializationHelper.h"
 #include "../fmath.h"
 #include "../Engine/Language.h"
+#include <sstream>
 
 namespace OpenXcom
 {
@@ -171,6 +177,17 @@ std::string Target::getName(Language *lang) const
 	if (_name.empty())
 		return getDefaultName(lang);
 	return _name;
+}
+
+std::string Target::getDisplayLabelForExport() const
+{
+	if (!_name.empty())
+	{
+		return _name;
+	}
+	std::ostringstream o;
+	o << getType() << '#' << _id;
+	return o.str();
 }
 
 /**

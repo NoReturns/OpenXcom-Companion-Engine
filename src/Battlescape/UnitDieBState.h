@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-08.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -38,6 +43,8 @@ private:
 	bool _noSound, _noCorpse;
 	int _extraFrame;
 public:
+	/// Companion: dying unit while this BState remains queued (snapshot settlement gating).
+	BattleUnit *getDyingUnit() const { return _unit; }
 	/// Creates a new UnitDieBState class
 	UnitDieBState(BattlescapeGame *parent, BattleUnit *unit, ItemDamageType damageType, bool noSound, bool noCorpse);
 	/// Cleans up the UnitDieBState.

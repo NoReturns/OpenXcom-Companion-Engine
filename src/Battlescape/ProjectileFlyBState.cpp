@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-02 through 2026-11-15.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -26,20 +31,49 @@
 #include "../Savegame/BattleUnit.h"
 #include "../Savegame/BattleItem.h"
 #include "../Savegame/SavedBattleGame.h"
+#include "../Engine/CompanionEventLog.h"
+#include "../Engine/CompanionPerceptionLog.h"
+#include "../Engine/CompanionCommandRuntime.h"
 #include "../Savegame/Tile.h"
 #include "../Mod/Mod.h"
 #include "../Engine/Sound.h"
 #include "../Mod/RuleItem.h"
+#include "../Mod/MapData.h"
 #include "../Engine/Options.h"
 #include "AIModule.h"
 #include "Camera.h"
 #include "Explosion.h"
+#include "BattlescapeGame.h"
 #include "BattlescapeState.h"
 #include "../Savegame/BattleUnitStatistics.h"
 #include "../fmath.h"
 
 namespace OpenXcom
 {
+
+namespace
+{
+
+void recordCompanionProjectileImpact(
+	SavedBattleGame *save,
+	const Position &voxelPos,
+	int voxelPart,
+	bool audible)
+{
+	if (save == 0)
+	{
+		return;
+	}
+	const Position mapTile(voxelPos.x / 16, voxelPos.y / 16, voxelPos.z / 24);
+	Tile *tile = save->getTile(mapTile);
+	BattleUnit *victim = tile != 0 ? tile->getUnit() : 0;
+	CompanionPerceptionLog &log = save->getCompanionPerceptionLog();
+	const int flightId = log.getActiveProjectileFlightId();
+	const int impactOrdinal = log.allocateProjectileImpactOrdinal();
+	log.tryRecordProjectileImpactObserved(save, mapTile, audible, voxelPart, victim, flightId, impactOrdinal);
+}
+
+} // namespace
 
 /**
  * Sets up an ProjectileFlyBState.
@@ -435,6 +469,71 @@ bool ProjectileFlyBState::createNewProjectile()
 	if (_action.type != BA_THROW && _action.type != BA_LAUNCH)
 		_unit->getStatistics()->shotsFiredCounter++;
 
+	_parent->getSave()->getCompanionEventLog().tryRecordWeaponFired(_parent->getSave(), _action, _unit);
+
+	if (_action.type != BA_THROW && _action.type != BA_LAUNCH)
+	{
+		_parent->getSave()->getCompanionPerceptionLog().tryRecordGunfireObserved(
+			_parent->getSave(), _unit, _unit->getPosition(), true);
+	}
+
+	if (_action.playerOrdered &&
+	    (_action.type == BA_SNAPSHOT || _action.type == BA_AUTOSHOT || _action.type == BA_AIMEDSHOT))
+	{
+		CompanionCommandRuntime::notifySnapShotProjectileLaunched(_unit->getId());
+	}
+	if (_action.playerOrdered &&
+	    (_action.type == BA_THROW || _action.type == BA_LAUNCH))
+	{
+		CompanionCommandRuntime::notifyThrowProjectileLaunched(_unit->getId());
+	}
+
+	if ((_action.type == BA_THROW || _action.type == BA_LAUNCH) && !_action.playerOrdered)
+	{
+		bool throwLaunchSoundAudible = false;
+		if (_action.type == BA_THROW)
+		{
+			throwLaunchSoundAudible = true;
+		}
+		else if (_ammo != 0 && _ammo->getRules()->getFireSound() != -1)
+		{
+			throwLaunchSoundAudible = true;
+		}
+		else if (_action.weapon != 0 && _action.weapon->getRules()->getFireSound() != -1)
+		{
+			throwLaunchSoundAudible = true;
+		}
+		const BattleItem *perceptionItem = _action.type == BA_LAUNCH ? _ammo : _projectileItem;
+		_parent->getSave()->getCompanionPerceptionLog().tryRecordThrowOrLaunchObserved(
+			_parent->getSave(),
+			_unit,
+			_unit->getPosition(),
+			_action.type == BA_LAUNCH,
+			perceptionItem,
+			throwLaunchSoundAudible);
+	}
+
+	if (_action.type != BA_THROW && _action.type != BA_LAUNCH)
+	{
+		_parent->getSave()->getCompanionPerceptionLog().beginProjectileDirectionObservation(
+			_parent->getSave(), _unit->getId(), _action.autoShotCounter, _action.type);
+	}
+
+	if (_action.reactionFire)
+	{
+		bool reactionAudible = false;
+		if (_ammo != 0 && _ammo->getRules()->getFireSound() != -1)
+		{
+			reactionAudible = true;
+		}
+		else if (_action.weapon != 0 && _action.weapon->getRules()->getFireSound() != -1)
+		{
+			reactionAudible = true;
+		}
+		_parent->getSave()->getCompanionPerceptionLog().tryRecordReactionAttackExecuted(
+			_parent->getSave(), _unit, _unit->getPosition(), "snap", reactionAudible);
+	}
+
 	return true;
 }
 
@@ -570,7 +669,10 @@ void ProjectileFlyBState::think()
 						offset = -2;
 					}
 
-					_parent->statePushFront(new ExplosionBState(_parent, _parent->getMap()->getProjectile()->getPosition(offset), _ammo, _action.actor, 0, (_action.type != BA_AUTOSHOT || _action.autoShotCounter == _action.weapon->getRules()->getAutoShots() || !_action.weapon->getAmmoItem())));
+					const Position impactVoxel = _parent->getMap()->getProjectile()->getPosition(offset);
+					const bool impactAudible = _ammo != 0 && _ammo->getRules()->getHitSound() != -1;
+					recordCompanionProjectileImpact(_parent->getSave(), impactVoxel, _projectileImpact, impactAudible);
+					_parent->statePushFront(new ExplosionBState(_parent, impactVoxel, _ammo, _action.actor, 0, (_action.type != BA_AUTOSHOT || _action.autoShotCounter == _action.weapon->getRules()->getAutoShots() || !_action.weapon->getAmmoItem())));
 
 					if (_projectileImpact == V_UNIT)
 					{
@@ -595,11 +697,14 @@ void ProjectileFlyBState::think()
 								// insert an explosion and hit
 								if (secondaryImpact != V_OUTOFBOUNDS)
 								{
+									const Position pelletVoxel = proj->getPosition(offset);
+									const bool pelletAudible = _ammo->getRules()->getHitSound() != -1;
+									recordCompanionProjectileImpact(_parent->getSave(), pelletVoxel, secondaryImpact, pelletAudible);
 									if (secondaryImpact == V_UNIT)
 									{
-										projectileHitUnit(proj->getPosition(offset));
+										projectileHitUnit(pelletVoxel);
 									}
-									Explosion *explosion = new Explosion(proj->getPosition(offset), _ammo->getRules()->getHitAnimation());
+									Explosion *explosion = new Explosion(pelletVoxel, _ammo->getRules()->getHitAnimation());
 									_parent->getMap()->getExplosions()->push_back(explosion);
 									if (_ammo->getRules()->getExplosionRadius() != 0)
 									{
@@ -629,6 +734,7 @@ void ProjectileFlyBState::think()
 				}
 			}
 
+			_parent->getSave()->getCompanionPerceptionLog().finalizeProjectileDirectionObservation(_parent->getSave());
 			delete _parent->getMap()->getProjectile();
 			_parent->getMap()->setProjectile(0);
 		}
@@ -657,6 +763,70 @@ void ProjectileFlyBState::cancel()
  * @param target Tile to throw to.
  * @return True when the range is valid.
  */
+bool ProjectileFlyBState::companionPreflightVisibleUnitTargetBlocked(
+	const BattleAction &action,
+	SavedBattleGame *save,
+	BattlescapeGame *game,
+	const Position &origin)
+{
+	if (save == 0 || action.actor == 0 || action.weapon == 0)
+	{
+		return false;
+	}
+	if (game == 0 || !game->getPanicHandled())
+	{
+		return false;
+	}
+	if (action.weapon->getRules()->getArcingShot())
+	{
+		return false;
+	}
+	switch (action.type)
+	{
+	case BA_SNAPSHOT:
+	case BA_AIMEDSHOT:
+	case BA_AUTOSHOT:
+		break;
+	default:
+		return false;
+	}
+	if (action.type == BA_LAUNCH)
+	{
+		return false;
+	}
+	if (Options::forceFire && (SDL_GetModState() & KMOD_CTRL) != 0 && save->getSide() == FACTION_PLAYER)
+	{
+		return false;
+	}
+	Tile *targetTile = save->getTile(action.target);
+	if (targetTile == 0)
+	{
+		return false;
+	}
+	BattleUnit *targetUnit = targetTile->getUnit();
+	if (targetUnit == 0)
+	{
+		return false;
+	}
+	BattleUnit *actor = action.actor;
+	if (actor->getFaction() == FACTION_PLAYER && !targetUnit->getVisible())
+	{
+		return false;
+	}
+	if (origin == action.target || targetUnit == actor)
+	{
+		return false;
+	}
+	BattleAction mutableAction = action;
+	Position originVoxel = save->getTileEngine()->getOriginVoxel(mutableAction, save->getTile(origin));
+	Position targetVoxel;
+	if (!save->getTileEngine()->canTargetUnit(&originVoxel, targetTile, &targetVoxel, actor, false))
+	{
+		return true;
+	}
+	return false;
+}
+
 bool ProjectileFlyBState::validThrowRange(BattleAction *action, Position origin, Tile *target)
 {
 	// note that all coordinates and thus also distances below are in number of tiles (not in voxels).

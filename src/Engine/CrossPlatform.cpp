@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-21.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -1200,6 +1205,38 @@ void crashDump(void *ex, const std::string &err)
 	std::ostringstream error;
 #ifdef _MSC_VER
 	PEXCEPTION_POINTERS exception = (PEXCEPTION_POINTERS)ex;
+	// Write the dump before symbol lookup, exception formatting, or the crash dialog.
+	// Those steps may fail or block when the process is already damaged.
+	const DWORD processId = GetCurrentProcessId();
+	std::string dumpName = Options::getUserFolder() + now() + "-" + std::to_string(processId) + ".dmp";
+	HANDLE dumpFile = CreateFileA(dumpName.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+	DWORD dumpError = ERROR_SUCCESS;
+	if (dumpFile == INVALID_HANDLE_VALUE)
+	{
+		dumpError = GetLastError();
+	}
+	else
+	{
+		MINIDUMP_EXCEPTION_INFORMATION exceptionInformation;
+		exceptionInformation.ThreadId = GetCurrentThreadId();
+		exceptionInformation.ExceptionPointers = exception;
+		exceptionInformation.ClientPointers = FALSE;
+		if (!MiniDumpWriteDump(GetCurrentProcess(), processId, dumpFile, MiniDumpNormal,
+			exception ? &exceptionInformation : NULL, NULL, NULL))
+		{
+			dumpError = GetLastError();
+		}
+		CloseHandle(dumpFile);
+	}
+	if (dumpError == ERROR_SUCCESS)
+	{
+		Log(LOG_FATAL) << "Crash dump generated at " << dumpName;
+	}
+	else
+	{
+		Log(LOG_FATAL) << "Crash dump write failed at " << dumpName << " Win32 error=" << dumpError;
+	}
+
 	std::exception *cppException = 0;
 	switch (exception->ExceptionRecord->ExceptionCode)
 	{
@@ -1216,21 +1253,6 @@ void crashDump(void *ex, const std::string &err)
 	}
 	Log(LOG_FATAL) << "A fatal error has occurred: " << error.str();
 	stackTrace(exception->ContextRecord);
-	std::string dumpName = Options::getUserFolder();
-	dumpName += now() + ".dmp";
-	HANDLE dumpFile = CreateFileA(dumpName.c_str(), GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-	MINIDUMP_EXCEPTION_INFORMATION exceptionInformation;
-	exceptionInformation.ThreadId = GetCurrentThreadId();
-	exceptionInformation.ExceptionPointers = exception;
-	exceptionInformation.ClientPointers = FALSE;
-	if (MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dumpFile, MiniDumpNormal, exception ? &exceptionInformation : NULL, NULL, NULL))
-	{
-		Log(LOG_FATAL) << "Crash dump generated at " << dumpName;
-	}
-	else
-	{
-		Log(LOG_FATAL) << "No crash dump generated: " << GetLastError();
-	}
 #else
 	if (ex == 0)
 	{

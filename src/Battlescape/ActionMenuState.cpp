@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-04 through 2026-11-15.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -28,6 +33,7 @@
 #include "ActionMenuItem.h"
 #include "PrimeGrenadeState.h"
 #include "MedikitState.h"
+#include "../Engine/CompanionMedikitExecutionCore.h"
 #include "ScannerState.h"
 #include "../Savegame/SavedGame.h"
 #include "../Savegame/SavedBattleGame.h"
@@ -38,6 +44,25 @@
 
 namespace OpenXcom
 {
+
+namespace
+{
+
+bool isHumanPlayerOrderMenuAction(BattleActionType type)
+{
+	return type == BA_THROW
+		|| type == BA_SNAPSHOT
+		|| type == BA_AIMEDSHOT
+		|| type == BA_AUTOSHOT
+		|| type == BA_LAUNCH
+		|| type == BA_HIT
+		|| type == BA_PANIC
+		|| type == BA_MINDCONTROL
+		|| type == BA_PRIME
+		|| type == BA_USE;
+}
+
+} // namespace
 
 /**
  * Initializes all the elements in the Action Menu window.
@@ -210,6 +235,14 @@ void ActionMenuState::btnActionMenuItemClick(Action *action)
 	{
 		_action->type = _actionMenu[btnID]->getAction();
 		_action->TU = _actionMenu[btnID]->getTUs();
+		BattlescapeGame *battleGame = _game->getSavedGame()->getSavedBattle()->getBattleGame();
+		if (battleGame != 0 && isHumanPlayerOrderMenuAction(_action->type)
+			&& battleGame->warnIfHumanPlayerOrderDenied(_action->actor))
+		{
+			_action->type = BA_NONE;
+			_game->popState();
+			return;
+		}
 		if (_action->type != BA_THROW &&
 			_action->actor->getOriginalFaction() == FACTION_PLAYER &&
 			!_game->getSavedGame()->isResearched(weapon->getRequirements()))
@@ -236,31 +269,8 @@ void ActionMenuState::btnActionMenuItemClick(Action *action)
 		}
 		else if (_action->type == BA_USE && weapon->getBattleType() == BT_MEDIKIT)
 		{
-			BattleUnit *targetUnit = NULL;
-			std::vector<BattleUnit*> *const units (_game->getSavedGame()->getSavedBattle()->getUnits());
-			for (std::vector<BattleUnit*>::const_iterator i = units->begin(); i != units->end() && !targetUnit; ++i)
-			{
-				// we can heal a unit that is at the same position, unconscious and healable(=woundable)
-				if ((*i)->getPosition() == _action->actor->getPosition() && *i != _action->actor && (*i)->getStatus() == STATUS_UNCONSCIOUS && (*i)->isWoundable())
-				{
-					targetUnit = *i;
-				}
-			}
-			if (!targetUnit)
-			{
-				if (_game->getSavedGame()->getSavedBattle()->getTileEngine()->validMeleeRange(
-					_action->actor->getPosition(),
-					_action->actor->getDirection(),
-					_action->actor,
-					0, &_action->target, false))
-				{
-					Tile * tile (_game->getSavedGame()->getSavedBattle()->getTile(_action->target));
-					if (tile != 0 && tile->getUnit() && tile->getUnit()->isWoundable())
-					{
-						targetUnit = tile->getUnit();
-					}
-				}
-			}
+			SavedBattleGame *battle = _game->getSavedGame()->getSavedBattle();
+			BattleUnit *targetUnit = CompanionMedikitExecutionCore::resolveNativeMedikitTarget(battle, _action->actor);
 			if (targetUnit)
 			{
 				_game->popState();
@@ -317,6 +327,12 @@ void ActionMenuState::btnActionMenuItemClick(Action *action)
 				0, &_action->target))
 			{
 				_action->result = "STR_THERE_IS_NO_ONE_THERE";
+			}
+			else if (battleGame != 0 && battleGame->warnIfHumanPlayerOrderDenied(_action->actor))
+			{
+				_action->type = BA_NONE;
+				_game->popState();
+				return;
 			}
 			_game->popState();
 		}

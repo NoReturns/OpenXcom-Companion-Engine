@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-13.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -67,8 +72,10 @@ private:
 	bool _unitDying, _smoothCamera, _smoothingEngaged, _flashScreen;
 	PathPreview _previewSetting;
 	Text *_txtAccuracy;
+	Text *_txtHoverCoords;
 	SurfaceSet *_projectileSet;
 
+	void drawHoverTileCoordinateLabel(Surface *surface, int screenX, int screenY);
 	void drawUnit(Surface *surface, Tile *unitTile, Tile *currTile, Position tileScreenPosition, int shade, int obstacleShade, bool topLayer);
 	void drawTerrain(Surface *surface);
 	int getTerrainLevel(const Position& pos, int size) const;

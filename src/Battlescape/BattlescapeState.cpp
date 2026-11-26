@@ -1,4 +1,10 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-03 through 2026-11-22.
+ * An additional uncommitted change has no established Git date.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -64,6 +70,13 @@
 #include "../Mod/Armor.h"
 #include "../Mod/RuleUfo.h"
 #include "../Savegame/SavedGame.h"
+#include "../Engine/CompanionGithubQuotaHudOverlay.h"
+#include "../Engine/CompanionGithubQuotaHudCore.h"
+#include "../Engine/CompanionOnDemandRelayOverlay.h"
+#include "../Engine/CompanionBattlescapeOwnershipCore.h"
+#include "../Engine/CompanionTacticalAuthorityCore.h"
+#include "../Engine/CompanionSoldierOwnershipCore.h"
+#include "../Engine/CompanionRulesReferenceExport.h"
 #include "../Savegame/SavedBattleGame.h"
 #include "../Savegame/Tile.h"
 #include "../Savegame/BattleUnit.h"
@@ -79,7 +92,7 @@ namespace OpenXcom
  * Initializes all the elements in the Battlescape screen.
  * @param game Pointer to the core game.
  */
-BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseScrolling(false), _isMouseScrolled(false), _xBeforeMouseScrolling(0), _yBeforeMouseScrolling(0), _totalMouseMoveX(0), _totalMouseMoveY(0), _mouseMovedOverThreshold(0), _mouseOverIcons(false), _autosave(false)
+BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseScrolling(false), _isMouseScrolled(false), _xBeforeMouseScrolling(0), _yBeforeMouseScrolling(0), _totalMouseMoveX(0), _totalMouseMoveY(0), _mouseMovedOverThreshold(0), _mouseOverIcons(false), _autosave(false), _briefingF6KeyHeld(false)
 {
 	std::fill_n(_visibleUnit, 10, (BattleUnit*)(0));
 
@@ -143,6 +156,7 @@ BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseSc
 
 	// Create soldier stats summary
 	_txtName = new Text(136, 10, x + 135, y + 32);
+	_txtCompanionOwner = new Text(48, 9, x + 135, y + 22);
 
 	_numTimeUnits = new NumberText(15, 5, x + 136, y + 42);
 	_barTimeUnits = new Bar(102, 3, x + 170, y + 41);
@@ -157,6 +171,8 @@ BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseSc
 	_barMorale = new Bar(102, 3, x + 170, y + 53);
 
 	_txtDebug = new Text(300, 10, 20, 0);
+	_txtGithubQuota = CompanionGithubQuotaHudOverlay::createHudText(
+		CompanionGithubQuotaHudCore::computeHudAnchorY(screenHeight, iconsHeight + 4));
 	_txtTooltip = new Text(300, 10, x + 2, y - 10);
 
 	// Set palette
@@ -217,6 +233,7 @@ BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseSc
 	add(_btnAbort, "buttonAbort", "battlescape", _icons);
 	add(_btnStats, "buttonStats", "battlescape", _icons);
 	add(_txtName, "textName", "battlescape", _icons);
+	add(_txtCompanionOwner, "textName", "battlescape", _icons);
 	add(_numTimeUnits, "numTUs", "battlescape", _icons);
 	add(_numEnergy, "numEnergy", "battlescape", _icons);
 	add(_numHealth, "numHealth", "battlescape", _icons);
@@ -438,6 +455,8 @@ BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseSc
 	_btnPsi->onMouseClick((ActionHandler)&BattlescapeState::btnPsiClick);
 
 	_txtName->setHighContrast(true);
+	_txtCompanionOwner->setHighContrast(true);
+	_txtCompanionOwner->setVisible(false);
 
 	_barTimeUnits->setScale(1.0);
 	_barEnergy->setScale(1.0);
@@ -472,6 +491,26 @@ BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseSc
 
 	_battleGame = new BattlescapeGame(_save, this);
 
+	add(_txtGithubQuota);
+	CompanionOnDemandRelayOverlay::createUi(this, &_companionRelayUi, "battlescape");
+	_companionRelayUi.btnSend->onMouseClick((ActionHandler)&BattlescapeState::btnCompanionSendClick);
+	_companionRelayUi.btnRetrieve->onMouseClick((ActionHandler)&BattlescapeState::btnCompanionRetrieveClick);
+	if (_companionRelayUi.btnAutoRetrieve != 0)
+	{
+		_companionRelayUi.btnAutoRetrieve->onMouseClick(
+			(ActionHandler)&BattlescapeState::btnCompanionAutoRetrieveToggleClick);
+	}
+	if (_companionRelayUi.btnAutoIntervalLess != 0)
+	{
+		_companionRelayUi.btnAutoIntervalLess->onMouseClick(
+			(ActionHandler)&BattlescapeState::btnCompanionAutoRetrieveIntervalLessClick);
+	}
+	if (_companionRelayUi.btnAutoIntervalMore != 0)
+	{
+		_companionRelayUi.btnAutoIntervalMore->onMouseClick(
+			(ActionHandler)&BattlescapeState::btnCompanionAutoRetrieveIntervalMoreClick);
+	}
+
 	_barHealthColor = _barHealth->getColor();
 }
 
@@ -481,9 +520,20 @@ BattlescapeState::BattlescapeState() : _reserve(0), _firstInit(true), _isMouseSc
  */
 BattlescapeState::~BattlescapeState()
 {
+	Log(LOG_INFO) << "Battle transition: BattlescapeState destruction begin";
+	CompanionOnDemandRelayOverlay::leaveBattlescapeSession();
 	delete _animTimer;
 	delete _gameTimer;
+	if (_save != 0 && _save->getBattleState() == this)
+	{
+		if (_game->getSavedGame() != 0 && _game->getSavedGame()->getSavedBattle() == _save)
+		{
+			_save->setGeoscapeSaveHint(_game->getSavedGame());
+		}
+		_save->setBattleState(0);
+	}
 	delete _battleGame;
+	Log(LOG_INFO) << "Battle transition: BattlescapeState destruction complete";
 }
 
 /**
@@ -491,6 +541,11 @@ BattlescapeState::~BattlescapeState()
  */
 void BattlescapeState::init()
 {
+	if (_firstInit)
+	{
+		// Game::run() deletes queued states before initializing their replacements.
+		CompanionOnDemandRelayOverlay::enterBattlescapeSession();
+	}
 	if (_save->getAmbientSound() != -1)
 	{
 		_game->getMod()->getSoundByDepth(_save->getDepth(), _save->getAmbientSound())->loop();
@@ -498,8 +553,14 @@ void BattlescapeState::init()
 	}
 
 	State::init();
+	CompanionOnDemandRelayOverlay::layoutForBattlescapeTop(
+		&_companionRelayUi, Options::baseXResolution, Options::baseYResolution);
 	_animTimer->start();
 	_gameTimer->start();
+	CompanionGithubQuotaHudOverlay::layoutHudText(
+		_txtGithubQuota,
+		Options::baseYResolution,
+		_game->getMod()->getInterface("battlescape")->getElement("icons")->h + 4);
 	_map->setFocus(true);
 	_map->cacheUnits();
 	_map->draw();
@@ -561,6 +622,9 @@ void BattlescapeState::init()
 void BattlescapeState::think()
 {
 	static bool popped = false;
+
+	CompanionGithubQuotaHudOverlay::tick(_txtGithubQuota);
+	CompanionOnDemandRelayOverlay::tickBattlescape(&_companionRelayUi, _save);
 
 	if (_gameTimer->isRunning())
 	{
@@ -725,6 +789,14 @@ void BattlescapeState::mapPress(Action *action)
  */
 void BattlescapeState::mapClick(Action *action)
 {
+	if (CompanionOnDemandRelayOverlay::absPointHitsVisibleRelayControl(
+		&_companionRelayUi,
+		static_cast<int>(action->getAbsoluteXMouse()),
+		static_cast<int>(action->getAbsoluteYMouse())))
+	{
+		action->getDetails()->type = SDL_NOEVENT;
+		return;
+	}
 	// The following is the workaround for a rare problem where sometimes
 	// the mouse-release event is missed for any reason.
 	// However if the SDL is also missed the release event, then it is to no avail :(
@@ -895,6 +967,10 @@ void BattlescapeState::btnKneelClick(Action *)
 		BattleUnit *bu = _save->getSelectedUnit();
 		if (bu)
 		{
+			if (_battleGame->warnIfHumanPlayerOrderDenied(bu))
+			{
+				return;
+			}
 			_battleGame->kneel(bu);
 			toggleKneelButton(bu);
 
@@ -1114,6 +1190,10 @@ void BattlescapeState::btnLeftHandItemClick(Action *)
 		_battleGame->cancelCurrentAction();
 
 		BattleUnit *unit = _save->getSelectedUnit();
+		if (_battleGame->warnIfHumanPlayerOrderDenied(unit))
+		{
+			return;
+		}
 		BattleItem *leftHandItem = getLeftHandItem(unit);
 
 		if (leftHandItem != getSpecialMeleeWeapon(unit))
@@ -1147,6 +1227,10 @@ void BattlescapeState::btnRightHandItemClick(Action *)
 		_battleGame->cancelCurrentAction();
 
 		BattleUnit *unit = _save->getSelectedUnit();
+		if (_battleGame->warnIfHumanPlayerOrderDenied(unit))
+		{
+			return;
+		}
 		BattleItem *rightHandItem = getRightHandItem(unit);
 
 		if (rightHandItem != getSpecialMeleeWeapon(unit))
@@ -1243,7 +1327,15 @@ void BattlescapeState::btnReserveClick(Action *action)
  */
 void BattlescapeState::btnReloadClick(Action *)
 {
-	if (playableUnitSelected() && _save->getSelectedUnit()->checkAmmo())
+	if (!playableUnitSelected())
+	{
+		return;
+	}
+	if (_battleGame->warnIfHumanPlayerOrderDenied(_save->getSelectedUnit()))
+	{
+		return;
+	}
+	if (_save->getSelectedUnit()->checkAmmo())
 	{
 		_game->getMod()->getSoundByDepth(_save->getDepth(), Mod::ITEM_RELOAD)->play(-1, getMap()->getSoundAngle(_save->getSelectedUnit()->getPosition()));
 		updateSoldierInfo();
@@ -1305,12 +1397,17 @@ void BattlescapeState::updateSoldierInfo(bool checkFOV)
 	if (!playableUnit)
 	{
 		_txtName->setText("");
+		_txtName->setColor(
+			CompanionBattlescapeOwnershipCore::defaultBattlescapeSoldierNameColor(_game->getMod()));
+		_txtCompanionOwner->setVisible(false);
 		showPsiButton(false);
 		toggleKneelButton(0);
 		return;
 	}
 
 	_txtName->setText(battleUnit->getName(_game->getLanguage(), false));
+	refreshCompanionOwnershipIndicator();
+	applySelectedSoldierNameOwnershipColor(battleUnit);
 	Soldier *soldier = battleUnit->getGeoscapeSoldier();
 	if (soldier != 0)
 	{
@@ -1558,6 +1655,39 @@ inline void BattlescapeState::handle(Action *action)
 {
 	if (!_firstInit)
 	{
+		if (action->getDetails()->type == SDL_KEYDOWN && action->getDetails()->key.keysym.sym == SDLK_F6)
+		{
+			const bool mod = ((action->getDetails()->key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT)) != 0);
+			if (!mod && !_briefingF6KeyHeld)
+			{
+				_briefingF6KeyHeld = true;
+				_battleGame->requestCompanionBriefing(true);
+			}
+			return;
+		}
+		if (action->getDetails()->type == SDL_KEYUP && action->getDetails()->key.keysym.sym == SDLK_F6)
+		{
+			_briefingF6KeyHeld = false;
+			return;
+		}
+		if (action->getDetails()->type == SDL_KEYDOWN
+		    && (SDL_GetModState() & KMOD_CTRL) != 0
+		    && (SDL_GetModState() & KMOD_SHIFT) != 0
+		    && action->getDetails()->key.keysym.sym == SDLK_r)
+		{
+			SavedGame *campaignSave = _game->getSavedGame();
+			if (campaignSave != 0)
+			{
+				CompanionRulesReferenceExport::tryExport(campaignSave, _game->getMod());
+			}
+			return;
+		}
+
+		if (CompanionOnDemandRelayOverlay::tryConsumeRelayMouseAction(this, action, &_companionRelayUi))
+		{
+			return;
+		}
+
 		if (_game->getCursor()->getVisible() || ((action->getDetails()->type == SDL_MOUSEBUTTONDOWN || action->getDetails()->type == SDL_MOUSEBUTTONUP) && action->getDetails()->button.button == SDL_BUTTON_RIGHT))
 		{
 			State::handle(action);
@@ -2012,6 +2142,8 @@ void BattlescapeState::popup(State *state)
  */
 void BattlescapeState::finishBattle(bool abort, int inExitArea)
 {
+	Log(LOG_INFO) << "Battle transition: finishBattle begin mission=" << _save->getMissionType()
+		<< " abort=" << abort << " inExitArea=" << inExitArea;
 	while (!_game->isState(this))
 	{
 		_game->popState();
@@ -2055,7 +2187,9 @@ void BattlescapeState::finishBattle(bool abort, int inExitArea)
 		_animTimer->stop();
 		_gameTimer->stop();
 		_game->popState();
+		Log(LOG_INFO) << "Battle transition: creating DebriefingState";
 		_game->pushState(new DebriefingState);
+		Log(LOG_INFO) << "Battle transition: DebriefingState pushed";
 		std::string cutscene;
 		if (ruleDeploy)
 		{
@@ -2208,16 +2342,22 @@ void BattlescapeState::btnZeroTUsClick(Action *action)
 {
 	if (allowButtons())
 	{
+		BattleUnit *unit = _battleGame->getSave()->getSelectedUnit();
+		if (unit == 0)
+		{
+			return;
+		}
+		if (_battleGame->warnIfHumanPlayerOrderDenied(unit))
+		{
+			return;
+		}
 		SDL_Event ev;
 		ev.type = SDL_MOUSEBUTTONDOWN;
 		ev.button.button = SDL_BUTTON_LEFT;
 		Action a = Action(&ev, 0.0, 0.0, 0, 0);
 		action->getSender()->mousePress(&a, this);
-		if (_battleGame->getSave()->getSelectedUnit())
-		{
-			_battleGame->getSave()->getSelectedUnit()->setTimeUnits(0);
-			updateSoldierInfo();
-		}
+		unit->setTimeUnits(0);
+		updateSoldierInfo();
 	}
 }
 
@@ -2338,6 +2478,77 @@ void BattlescapeState::stopScrolling(Action *action)
 void BattlescapeState::autosave()
 {
 	_autosave = true;
+}
+
+void BattlescapeState::btnCompanionSendClick(Action *action)
+{
+	_battleGame->requestCompanionBriefing(true);
+	if (action != 0 && action->getDetails() != 0)
+	{
+		action->getDetails()->type = SDL_NOEVENT;
+	}
+}
+
+void BattlescapeState::btnCompanionRetrieveClick(Action *action)
+{
+	CompanionOnDemandRelayOverlay::onRetrievePressed();
+	if (action != 0 && action->getDetails() != 0)
+	{
+		action->getDetails()->type = SDL_NOEVENT;
+	}
+}
+
+void BattlescapeState::btnCompanionAutoRetrieveToggleClick(Action *action)
+{
+	CompanionOnDemandRelayOverlay::onAutoRetrieveTogglePressed();
+	if (action != 0 && action->getDetails() != 0)
+	{
+		action->getDetails()->type = SDL_NOEVENT;
+	}
+}
+
+void BattlescapeState::btnCompanionAutoRetrieveIntervalLessClick(Action *action)
+{
+	CompanionOnDemandRelayOverlay::onAutoRetrieveIntervalLessPressed();
+	if (action != 0 && action->getDetails() != 0)
+	{
+		action->getDetails()->type = SDL_NOEVENT;
+	}
+}
+
+void BattlescapeState::btnCompanionAutoRetrieveIntervalMoreClick(Action *action)
+{
+	CompanionOnDemandRelayOverlay::onAutoRetrieveIntervalMorePressed();
+	if (action != 0 && action->getDetails() != 0)
+	{
+		action->getDetails()->type = SDL_NOEVENT;
+	}
+}
+
+void BattlescapeState::applySelectedSoldierNameOwnershipColor(BattleUnit *battleUnit)
+{
+	_txtName->setColor(CompanionBattlescapeOwnershipCore::battlescapeUnitNameColor(
+		_game->getMod(), battleUnit, _save, _save->getGeoscapeSave()));
+}
+
+void BattlescapeState::refreshCompanionOwnershipIndicator()
+{
+	SavedGame *campaign = _save->getGeoscapeSave();
+	BattleUnit *battleUnit = _save->getSelectedUnit();
+	if (campaign == 0 || battleUnit == 0 ||
+	    !CompanionBattlescapeOwnershipCore::isDeployedRosterSoldierUnit(battleUnit, campaign))
+	{
+		_txtCompanionOwner->setVisible(false);
+		return;
+	}
+	if (!CompanionTacticalAuthorityCore::isLiveCampaignPlayerSoldierUnit(battleUnit, campaign))
+	{
+		_txtCompanionOwner->setVisible(true);
+		_txtCompanionOwner->setText(tr("STR_COMPANION_STATUS_MIND_CONTROLLED"));
+		return;
+	}
+	// WP7B: ownership is shown by soldier name colour only (no HUMAN/ASTER caption).
+	_txtCompanionOwner->setVisible(false);
 }
 
 }

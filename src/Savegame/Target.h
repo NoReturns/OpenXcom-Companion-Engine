@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-08.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -66,6 +71,8 @@ public:
 	void setId(int id);
 	/// Gets the target's name.
 	virtual std::string getName(Language *lang) const;
+	/// Label for export/telemetry when Language may be unavailable (e.g. Companion JSON). Never calls lang.
+	std::string getDisplayLabelForExport() const;
 	/// Sets the target's name.
 	void setName(const std::string &newName);
 	/// Gets the target's default name.

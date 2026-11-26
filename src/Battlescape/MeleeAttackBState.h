@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-18.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -52,6 +57,15 @@ public:
 	/// Determine if the attack hit, and if so, do stuff.
 	void resolveHit();
 
+	/// Headless companion melee: native performMeleeAttack + resolveHit without inbox animation stack (S2a).
+	static bool companionExecuteMelee(
+		BattlescapeGame *parent,
+		BattleAction action,
+		BattleUnit *target,
+		std::string *rejectReason,
+		bool *meleeHitOut,
+		bool *targetUnconsciousOut,
+		bool *targetKilledOut);
 };
 
 }

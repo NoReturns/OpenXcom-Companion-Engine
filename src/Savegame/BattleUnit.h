@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-09.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -256,6 +261,8 @@ public:
 	int getFiringAccuracy(BattleActionType actionType, BattleItem *item);
 	/// Calculate accuracy modifier.
 	int getAccuracyModifier(BattleItem *item = 0);
+	/// Firing value shown in the battlescape inventory panel (matches modifier without a held weapon).
+	int getInventoryDisplayedFiringAccuracy();
 	/// Calculate throwing accuracy.
 	double getThrowingAccuracy();
 	/// Set armor value.

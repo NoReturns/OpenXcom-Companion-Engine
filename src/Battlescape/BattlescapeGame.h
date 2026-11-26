@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-02 through 2026-11-21.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -28,9 +33,12 @@ namespace OpenXcom
 
 class BattleUnit;
 class SavedBattleGame;
+class SavedGame;
 class BattleItem;
+class RuleInventory;
 class BattleState;
 class BattlescapeState;
+class Map;
 class Map;
 class TileEngine;
 class Pathfinding;
@@ -59,7 +67,16 @@ struct BattleAction
 	int finalFacing;
 	bool finalAction;
 	int number; // first action of turn, second, etc.?
-	BattleAction() : type(BA_NONE), actor(0), weapon(0), TU(0), targeting(false), value(0), strafe(false), run(false), diff(0), autoShotCounter(0), cameraPosition(0, 0, -1), desperate(false), finalFacing(-1), finalAction(false), number(0) { }
+	/// True when the player explicitly committed this action (UI fire confirm), not reaction/AI/panic.
+	bool playerOrdered;
+	/// True when TileEngine::tryReaction scheduled this attack (not deliberate player/AI turn fire).
+	bool reactionFire;
+	/// Companion headless melee harness: skip cosmetic ExplosionBState push (S2a only).
+	bool companionHeadlessMelee;
+	/// Companion relay melee: native state stack + result capture (S3).
+	bool companionRelayMelee;
+	int companionRelayMeleeTargetUnitId;
+	BattleAction() : type(BA_NONE), actor(0), weapon(0), TU(0), targeting(false), value(0), strafe(false), run(false), diff(0), autoShotCounter(0), cameraPosition(0, 0, -1), desperate(false), finalFacing(-1), finalAction(false), number(0), playerOrdered(false), reactionFire(false), companionHeadlessMelee(false), companionRelayMelee(false), companionRelayMeleeTargetUnitId(0) { }
 };
 
 /**
@@ -70,12 +87,51 @@ class BattlescapeGame
 private:
 	SavedBattleGame *_save;
 	BattlescapeState *_parentState;
+	Map *_companionProjectileHarnessMap;
 	std::list<BattleState*> _states, _deleted;
 	bool _playerPanicHandled;
 	int _AIActionCounter;
 	BattleAction _currentAction;
 	bool _AISecondMove, _playedAggroSound;
 	bool _endTurnRequested, _endTurnProcessed;
+	bool _companionBriefingPending;
+
+	SavedGame *companionCampaignSaveForValidation() const;
+	void companionUpdateSoldierInfoIfUiPresent(bool checkFOV = false);
+
+	enum CompanionMedikitExecMode
+	{
+		COMPANION_MEDIKIT_PAINKILLER,
+		COMPANION_MEDIKIT_STIMULANT,
+		COMPANION_MEDIKIT_HEAL
+	};
+	bool companionMedikitActorAuthorized(BattleUnit *actor, std::string *rejectReason) const;
+	bool tryExecuteCompanionMedikitShared(
+		BattleUnit *actor,
+		BattleItem *medikit,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		CompanionMedikitExecMode mode,
+		int bodyPart,
+		std::string *rejectReason,
+		int *tuSpentOut,
+		bool *targetRevivedOut);
+	bool tryExecuteCompanionPsiAmpAttack(
+		BattleUnit *actor,
+		BattleItem *psiAmp,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut,
+		bool *psychicSucceededOut,
+		bool (*execute)(
+			BattlescapeGame *game,
+			BattleUnit *actor,
+			BattleItem *psiAmp,
+			BattleUnit *target,
+			std::string *rejectReason,
+			int *tuSpentOut,
+			bool *psychicSucceededOut));
 
 	/// Ends the turn.
 	void endTurn();
@@ -136,6 +192,8 @@ public:
 	BattleAction *getCurrentAction();
 	/// Determines whether there is an action currently going on.
 	bool isBusy() const;
+	/// Returns a copy of the rearmost queued battle state's action (regression / diagnostics).
+	bool getRearmostQueuedBattleAction(BattleAction *out) const;
 	/// Activates primary action (left click).
 	void primaryAction(Position pos);
 	/// Activates secondary action (right click).
@@ -194,6 +252,147 @@ public:
 	std::list<BattleState*> getStates();
 	/// Auto end the battle if conditions are met.
 	void autoEndBattle();
+	/// Queue or fulfill an F6 companion briefing request.
+	void requestCompanionBriefing(bool battleInitialized);
+	/// Fulfill a deferred briefing when the battlefield is idle.
+	void tryFulfillCompanionBriefing(bool battleInitialized);
+	/// Queue playerOrdered UnitWalkBState (shared by roster MOVE and HWP_MOVE executors).
+	bool queueCompanionPlayerOrderedWalk(BattleUnit *unit, Position dest, std::string *rejectReason);
+	/// Start a companion-authorized walk for roster soldiers only (no teleport).
+	bool tryExecuteCompanionMove(BattleUnit *unit, Position dest, std::string *rejectReason);
+	/// Start companion-authorized walk for friendly HWPs (caller must run HWP authority first).
+	bool tryExecuteCompanionHwpMove(BattleUnit *unit, Position dest, std::string *rejectReason);
+	/// Start companion-authorized walk for xcom-controlled MC hostiles.
+	bool tryExecuteCompanionMcMove(BattleUnit *unit, Position dest, std::string *rejectReason);
+	bool tryExecuteCompanionMcKneelDown(BattleUnit *unit, std::string *rejectReason);
+	bool tryExecuteCompanionMcStandUp(BattleUnit *unit, std::string *rejectReason);
+	bool tryExecuteCompanionMcTurnFace(
+		BattleUnit *unit,
+		Position target,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		int *finalDirectionOut = 0);
+	/// Kneel an authorized soldier down (not a stand-up toggle); uses native kneel() rules.
+	bool tryExecuteCompanionKneelDown(BattleUnit *unit, std::string *rejectReason);
+	bool tryExecuteCompanionStandUp(BattleUnit *unit, std::string *rejectReason);
+	/// Turn body toward target tile bearing (native UnitTurnBState semantics); no movement or fire.
+	bool tryExecuteCompanionTurnFace(
+		BattleUnit *unit,
+		Position target,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		int *finalDirectionOut = 0);
+	/// HWP turn-in-place (body or turret strafe); synchronous CompanionHwpTurnExecutionCore path.
+	bool tryExecuteCompanionHwpTurn(
+		BattleUnit *unit,
+		Position target,
+		bool turnPartIsTurret,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		int *finalDirectionOut = 0,
+		int *finalTurretDirectionOut = 0);
+	/// Fire one companion-authorized snap shot through the normal projectile pipeline.
+	bool tryExecuteCompanionSnapShot(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason);
+	/// Non-mutating directed-fire preflight (TU, ammo, LOS, busy) for companion and HWP executors.
+	bool preflightCompanionDirectedFire(
+		BattleUnit *unit,
+		Position target,
+		BattleItem *weapon,
+		BattleActionType actionType,
+		std::string *rejectReason);
+	/// Fire companion-authorized snap/auto/aimed shot through the normal projectile pipeline.
+	bool tryExecuteCompanionDirectedFire(BattleUnit *unit, Position target, BattleItem *weapon, BattleActionType actionType, std::string *rejectReason);
+	bool tryExecuteCompanionPrime(BattleUnit *unit, BattleItem *weapon, int fuseTimer, std::string *rejectReason);
+	bool tryExecuteCompanionThrow(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason);
+	/// Guided blaster-style launch through native BA_LAUNCH / ProjectileFlyBState (no manual trajectory).
+	bool tryExecuteCompanionLaunch(BattleUnit *unit, const std::vector<Position> &waypoints, BattleItem *weapon, std::string *rejectReason);
+	/// Headless companion tests: BattlescapeGame without BattlescapeState still needs Map for projectile states.
+	void setCompanionProjectileHarnessMap(Map *map) { _companionProjectileHarnessMap = map; }
+	/// Load an explicit compatible magazine into an empty-chamber hand-held firearm (same pathway as BattleUnit::checkAmmo / inventory reload, 15 TU).
+	bool tryExecuteCompanionReload(BattleUnit *unit, BattleItem *weapon, BattleItem *ammo, std::string *rejectReason);
+	/// Remove the inserted magazine from a hand-held firearm (mirrors Inventory::unload: 8 TU, ammo to STR_LEFT_HAND, weapon to STR_RIGHT_HAND).
+	bool tryExecuteCompanionUnload(BattleUnit *unit, BattleItem *weapon, int expectedLoadedAmmoBattleItemId, std::string *rejectReason);
+	/// Move one carried item between inventory sections (ruleset TU cost from source RuleInventory transfer costs; mirrors Inventory drag semantics).
+	bool tryExecuteCompanionInventoryMove(BattleUnit *unit, BattleItem *item, RuleInventory *destSlot, int destX, int destY, std::string *rejectReason);
+	/// Pick up one ground item on the actor tile into a carried section (ruleset TU via source slot getCost(STR_GROUND)).
+	bool tryExecuteCompanionPickup(
+		BattleUnit *unit,
+		BattleItem *item,
+		Position groundPosition,
+		RuleInventory *destSlot,
+		int destX,
+		int destY,
+		std::string *rejectReason);
+	/// Drop one carried item to ground on the actor tile (engine placement + ruleset TU via item slot getCost(STR_GROUND)).
+	bool tryExecuteCompanionDrop(BattleUnit *unit, BattleItem *item, std::string *rejectReason);
+	/// One native painkiller click (MedikitState parity); explicit target must match resolveNativeMedikitTarget.
+	bool tryExecuteCompanionMedikitPainKiller(
+		BattleUnit *actor,
+		BattleItem *medikit,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut = 0);
+	bool tryExecuteCompanionMedikitStimulant(
+		BattleUnit *actor,
+		BattleItem *medikit,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		bool *targetRevivedOut = 0);
+	bool tryExecuteCompanionMedikitHeal(
+		BattleUnit *actor,
+		BattleItem *medikit,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		int bodyPart,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		bool *targetRevivedOut = 0);
+	/// One native panic attack through PsiAttackBState (M1-WP10 S2a).
+	bool tryExecuteCompanionPsiPanic(
+		BattleUnit *actor,
+		BattleItem *psiAmp,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		bool *psychicSucceededOut = 0);
+	/// One native mind control attack through PsiAttackBState (M1-WP10 S2b).
+	bool tryExecuteCompanionPsiMindControl(
+		BattleUnit *actor,
+		BattleItem *psiAmp,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		bool *psychicSucceededOut = 0);
+	/// Headless Mind Probe BA_USE (M1 MIND-PROBE-18).
+	bool tryExecuteCompanionMindProbeUse(
+		BattleUnit *actor,
+		BattleItem *mindProbe,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut = 0);
+	/// Native BA_HIT melee / stun rod for companion (M1 melee S2a; headless harness path).
+	bool tryExecuteCompanionMeleeAttack(
+		BattleUnit *actor,
+		BattleItem *meleeWeapon,
+		const std::string &activeHandSlotId,
+		int targetUnitId,
+		std::string *rejectReason,
+		int *tuSpentOut = 0,
+		bool *meleeHitOut = 0,
+		bool *targetUnconsciousOut = 0,
+		bool *targetKilledOut = 0);
+	/// Poll local tactical-command.json when executor enabled.
+	void tickCompanionCommand(bool battleInitialized);
+	/// F4A/F4B1: human-initiated tactical order admission (companion policy scope only).
+	bool humanPlayerOrderPermitted(BattleUnit *unit) const;
+	/// Shows standard denial warning; returns true when the order was denied.
+	bool warnIfHumanPlayerOrderDenied(BattleUnit *unit) const;
 };
 
 }

@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-04 through 2026-11-20.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -46,13 +51,51 @@
 #include "BattlescapeGenerator.h"
 #include "TileEngine.h"
 #include "../Mod/RuleInterface.h"
+#include "../Engine/CompanionTacticalAuthorityCore.h"
+#include "../Engine/CompanionBattlescapeOwnershipCore.h"
+#include "../Engine/CompanionSoldierOwnershipCore.h"
+#include "../Interface/TextButton.h"
+#include "CompanionSquadOwnershipState.h"
+#include "../Engine/CompanionCommandRuntime.h"
 
 namespace OpenXcom
 {
 
+bool InventoryState::_warnIfInventoryMutationDenied() const
+{
+	BattleUnit *unit = _battleGame->getSelectedUnit();
+	if (unit == 0)
+	{
+		return false;
+	}
+	std::string controlJson;
+	CompanionTacticalAuthorityCore::tryReadRelayControlJsonFromSnapshotEnvironment(&controlJson);
+	if (CompanionTacticalAuthorityCore::humanPlayerOrderPermitted(
+		_game->getSavedGame(), _battleGame, unit, controlJson))
+	{
+		return false;
+	}
+	if (_parent != 0)
+	{
+		_parent->warning("STR_COMPANION_MOVEMENT_DENIED");
+	}
+	else
+	{
+		_inv->showWarning(tr("STR_COMPANION_MOVEMENT_DENIED"));
+	}
+	return true;
+}
+
 static const int _templateBtnX = 288;
-static const int _createTemplateBtnY = 90;
-static const int _applyTemplateBtnY  = 113;
+static const int _createTemplateBtnY = 79;
+static const int _applyTemplateBtnY  = 101;
+static const int _companionSquadBtnX = 289;
+static const int _companionSquadBtnY = 124;
+static const int _companionMcBtnW = 40;
+static const int _companionMcBtnH = 12;
+/** Left of SQUAD (289) with clear gap; matches squad-panel TextButton height. */
+static const int _companionMcBtnX = 245;
+static const int _companionMcBtnY = 124;
 
 /**
  * Initializes all the elements in the Inventory screen.
@@ -96,6 +139,9 @@ InventoryState::InventoryState(bool tu, BattlescapeState *parent) : _tu(tu), _pa
 	_btnRank = new BattlescapeButton(26, 23, 0, 0);
 	_btnCreateTemplate = new BattlescapeButton(32, 22, _templateBtnX, _createTemplateBtnY);
 	_btnApplyTemplate = new BattlescapeButton(32, 22, _templateBtnX, _applyTemplateBtnY);
+	_btnCompanionSquad = new TextButton(32, 12, _companionSquadBtnX, _companionSquadBtnY);
+	_btnCompanionMcCommand = new TextButton(_companionMcBtnW, _companionMcBtnH, _companionMcBtnX, _companionMcBtnY);
+	_txtCompanionMcFeedback = new Text(150, 10, 28, 138);
 	_selAmmo = new Surface(RuleInventory::HAND_W * RuleInventory::SLOT_W, RuleInventory::HAND_H * RuleInventory::SLOT_H, 272, 88);
 	_inv = new Inventory(_game, 320, 200, 0, 0, _parent == 0);
 
@@ -125,6 +171,9 @@ InventoryState::InventoryState(bool tu, BattlescapeState *parent) : _tu(tu), _pa
 	add(_btnRank, "rank", "inventory", _bg);
 	add(_btnCreateTemplate, "buttonCreate", "inventory", _bg);
 	add(_btnApplyTemplate, "buttonApply", "inventory", _bg);
+	add(_btnCompanionSquad, "button", "battlescape", _bg);
+	add(_btnCompanionMcCommand, "button", "battlescape", _bg);
+	add(_txtCompanionMcFeedback, "text", "battlescape", _bg);
 	add(_selAmmo);
 	add(_inv);
 
@@ -186,6 +235,22 @@ InventoryState::InventoryState(bool tu, BattlescapeState *parent) : _tu(tu), _pa
 	_btnGround->setTooltip("STR_SCROLL_RIGHT");
 	_btnGround->onMouseIn((ActionHandler)&InventoryState::txtTooltipIn);
 	_btnGround->onMouseOut((ActionHandler)&InventoryState::txtTooltipOut);
+
+	_btnCompanionSquad->setText(tr("STR_COMPANION_SQUAD_PANEL_BTN"));
+	_btnCompanionSquad->setTooltip("STR_COMPANION_SQUAD_OWNERSHIP");
+	_btnCompanionSquad->onMouseClick((ActionHandler)&InventoryState::btnCompanionSquadClick);
+	_btnCompanionSquad->onMouseIn((ActionHandler)&InventoryState::txtTooltipIn);
+	_btnCompanionSquad->onMouseOut((ActionHandler)&InventoryState::txtTooltipOut);
+
+	_btnCompanionMcCommand->setText(tr("STR_COMPANION_MC_ASSIGN_ASTER"));
+	_btnCompanionMcCommand->setTooltip("STR_COMPANION_MC_ASSIGN_TO_ASTER");
+	_btnCompanionMcCommand->onMouseClick((ActionHandler)&InventoryState::btnCompanionMcCommandClick);
+	_btnCompanionMcCommand->onMouseIn((ActionHandler)&InventoryState::txtTooltipIn);
+	_btnCompanionMcCommand->onMouseOut((ActionHandler)&InventoryState::txtTooltipOut);
+	_btnCompanionMcCommand->setVisible(false);
+
+	_txtCompanionMcFeedback->setHighContrast(true);
+	_txtCompanionMcFeedback->setVisible(false);
 
 	_btnRank->onMouseClick((ActionHandler)&InventoryState::btnRankClick);
 	_btnRank->setTooltip("STR_UNIT_STATS");
@@ -313,6 +378,7 @@ void InventoryState::init()
 
 	_txtName->setBig();
 	_txtName->setText(unit->getName(_game->getLanguage()));
+	refreshCompanionOwnershipDisplay();
 	_inv->setSelectedUnit(unit);
 	Soldier *s = unit->getGeoscapeSoldier();
 	if (s)
@@ -387,7 +453,7 @@ void InventoryState::updateStats()
 		_txtWeight->setSecondaryColor(_game->getMod()->getInterface("inventory")->getElement("weight")->color);
 	}
 
-	_txtFAcc->setText(tr("STR_ACCURACY_SHORT").arg((int)(unit->getBaseStats()->firing * unit->getHealth()) / unit->getBaseStats()->health));
+	_txtFAcc->setText(tr("STR_ACCURACY_SHORT").arg(unit->getInventoryDisplayedFiringAccuracy()));
 
 	_txtReact->setText(tr("STR_REACTIONS_SHORT").arg(unit->getBaseStats()->reactions));
 
@@ -535,6 +601,10 @@ void InventoryState::btnNextClick(Action *)
  */
 void InventoryState::btnUnloadClick(Action *)
 {
+	if (_warnIfInventoryMutationDenied())
+	{
+		return;
+	}
 	if (_inv->unload())
 	{
 		_txtItem->setText("");
@@ -552,6 +622,132 @@ void InventoryState::btnUnloadClick(Action *)
 void InventoryState::btnGroundClick(Action *)
 {
 	_inv->arrangeGround();
+}
+
+void InventoryState::btnCompanionSquadClick(Action *)
+{
+	if (_parent == 0)
+	{
+		return;
+	}
+	SavedGame *campaign = _battleGame->getGeoscapeSave();
+	if (campaign == 0)
+	{
+		return;
+	}
+	BattlescapeGame *liveGame = _parent->getBattleGame();
+	liveGame->cancelAllActions();
+	_game->pushState(new CompanionSquadOwnershipState(
+		_parent,
+		_battleGame,
+		campaign,
+		liveGame,
+		this));
+}
+
+void InventoryState::btnCompanionMcCommandClick(Action *)
+{
+	if (_parent == 0)
+	{
+		return;
+	}
+	BattleUnit *unit = _battleGame->getSelectedUnit();
+	SavedGame *campaign = _battleGame->getGeoscapeSave();
+	if (unit == 0 || campaign == 0)
+	{
+		return;
+	}
+	BattlescapeGame *liveGame = _parent->getBattleGame();
+	liveGame->cancelAllActions();
+	const CompanionSoldierOwnershipCore::SoldierControlMode mode =
+		CompanionBattlescapeOwnershipCore::effectiveTacticalMcHostileOwner(_battleGame, unit->getId());
+	const bool assignToAster = mode != CompanionSoldierOwnershipCore::CONTROL_AI;
+	const CompanionBattlescapeOwnershipCore::OwnershipChangeOutcome outcome =
+		CompanionBattlescapeOwnershipCore::tryApplyMcHostileOwnershipToggle(
+			campaign,
+			_battleGame,
+			liveGame,
+			_game->getMod(),
+			unit->getId(),
+			assignToAster,
+			CompanionCommandRuntime::getInFlightActorUnitId());
+	if (!outcome.ok)
+	{
+		const std::string key = CompanionBattlescapeOwnershipCore::changeErrorMessageKey(outcome.error);
+		if (_txtCompanionMcFeedback != 0)
+		{
+			_txtCompanionMcFeedback->setVisible(true);
+			_txtCompanionMcFeedback->setText(key.empty() ? tr("STR_COMPANION_HANDOFF_BLOCKED") : tr(key));
+		}
+		refreshCompanionOwnershipDisplay();
+		return;
+	}
+	if (_txtCompanionMcFeedback != 0)
+	{
+		_txtCompanionMcFeedback->setVisible(false);
+	}
+	refreshCompanionOwnershipDisplay();
+	if (_parent != 0)
+	{
+		_parent->updateSoldierInfo(false);
+	}
+}
+
+void InventoryState::refreshCompanionOwnershipDisplay()
+{
+	SavedGame *campaign = _game->getSavedGame();
+	const bool beforeGame = _battleGame->isBeforeGame();
+	if (_btnCompanionSquad != 0)
+	{
+		_btnCompanionSquad->setVisible(
+			CompanionBattlescapeOwnershipCore::shouldShowCompanionSquadInventoryButton(
+				_parent, campaign, beforeGame));
+	}
+	if (_btnCompanionMcCommand != 0)
+	{
+		BattleUnit *selected = _battleGame->getSelectedUnit();
+		const bool showMc = selected != 0
+			&& CompanionBattlescapeOwnershipCore::mcHostileShowsInventoryAiButton(
+				selected, _battleGame, campaign, beforeGame);
+		_btnCompanionMcCommand->setVisible(showMc);
+		if (showMc)
+		{
+			const CompanionSoldierOwnershipCore::SoldierControlMode mode =
+				CompanionBattlescapeOwnershipCore::effectiveTacticalMcHostileOwner(
+					_battleGame, selected->getId());
+			const bool ai = mode == CompanionSoldierOwnershipCore::CONTROL_AI;
+			_btnCompanionMcCommand->setText(ai ? tr("STR_COMPANION_MC_RECLAIM") : tr("STR_COMPANION_MC_ASSIGN_ASTER"));
+			_btnCompanionMcCommand->setTooltip(ai ? "STR_COMPANION_MC_RECLAIM_CONTROL" : "STR_COMPANION_MC_ASSIGN_TO_ASTER");
+		}
+	}
+	if (_txtCompanionMcFeedback != 0)
+	{
+		_txtCompanionMcFeedback->setVisible(false);
+	}
+	_battleGame->pruneCompanionMcHostileAssignments();
+	BattleUnit *unit = _battleGame->getSelectedUnit();
+	if (unit == 0)
+	{
+		return;
+	}
+	if (campaign == 0)
+	{
+		campaign = _battleGame->getGeoscapeSave();
+	}
+	if (campaign == 0 ||
+	    !CompanionBattlescapeOwnershipCore::isDeployedRosterSoldierUnit(unit, campaign))
+	{
+		_txtName->setColor(
+			CompanionBattlescapeOwnershipCore::defaultBattlescapeSoldierNameColor(_game->getMod()));
+		return;
+	}
+	const CompanionSoldierOwnershipCore::SoldierControlMode mode =
+		CompanionBattlescapeOwnershipCore::effectiveTacticalOwner(
+			_battleGame,
+			unit->getId(),
+			campaign->isLiveRosterSoldier(unit->getId()));
+	_txtName->setColor(CompanionBattlescapeOwnershipCore::soldierNameColorForEffectiveOwner(
+		_game->getMod(), mode));
 }
 
 /**
@@ -634,6 +830,10 @@ void InventoryState::btnApplyTemplateClick(Action *)
 	// it's ok if the template is empty -- it will just result in clearing the
 	// unit's inventory
 	if (_inv->getSelectedItem() != 0)
+	{
+		return;
+	}
+	if (_warnIfInventoryMutationDenied())
 	{
 		return;
 	}
@@ -777,6 +977,10 @@ void InventoryState::onClearInventory(Action *)
 	{
 		return;
 	}
+	if (_warnIfInventoryMutationDenied())
+	{
+		return;
+	}
 
 	BattleUnit               *unit       = _battleGame->getSelectedUnit();
 	std::vector<BattleItem*> *unitInv    = unit->getInventory();
@@ -797,6 +1001,10 @@ void InventoryState::onAutoequip(Action *)
 {
 	// don't act when moving items
 	if (_inv->getSelectedItem() != 0)
+	{
+		return;
+	}
+	if (_warnIfInventoryMutationDenied())
 	{
 		return;
 	}

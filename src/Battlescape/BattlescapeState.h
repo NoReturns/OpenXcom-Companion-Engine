@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-03 through 2026-11-08.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -18,6 +23,7 @@
  * along with OpenXcom.  If not, see <http:///www.gnu.org/licenses/>.
  */
 #include "../Engine/State.h"
+#include "../Engine/CompanionOnDemandRelayOverlay.h"
 #include "Position.h"
 
 #include <vector>
@@ -62,11 +68,14 @@ private:
 	BattleUnit *_visibleUnit[VISIBLE_MAX];
 	WarningMessage *_warning;
 	Text *_txtName;
+	Text *_txtCompanionOwner;
 	NumberText *_numTimeUnits, *_numEnergy, *_numHealth, *_numMorale, *_numLayers, *_numAmmoLeft, *_numAmmoRight;
 	Bar *_barTimeUnits, *_barEnergy, *_barHealth, *_barMorale;
 	Timer *_animTimer, *_gameTimer;
 	SavedBattleGame *_save;
 	Text *_txtDebug, *_txtTooltip;
+	Text *_txtGithubQuota;
+	CompanionOnDemandRelayOverlay::Ui _companionRelayUi;
 	std::vector<State*> _popups;
 	BattlescapeGame *_battleGame;
 	bool _firstInit;
@@ -81,6 +90,7 @@ private:
 	Position _cursorPosition;
 	Uint8 _barHealthColor;
 	bool _autosave;
+	bool _briefingF6KeyHeld;
 	/// Popups a context sensitive list of actions the user can choose from.
 	void handleItemClick(BattleItem *item);
 	/// Shifts the red colors of the visible unit buttons backgrounds.
@@ -147,6 +157,14 @@ public:
 	void btnEndTurnClick(Action *action);
 	/// Handler for clicking the Abort button.
 	void btnAbortClick(Action *action);
+	/// Companion send/retrieve relay controls (M1-25E).
+	void btnCompanionSendClick(Action *action);
+	void btnCompanionRetrieveClick(Action *action);
+	void btnCompanionAutoRetrieveToggleClick(Action *action);
+	void btnCompanionAutoRetrieveIntervalLessClick(Action *action);
+	void btnCompanionAutoRetrieveIntervalMoreClick(Action *action);
+	void refreshCompanionOwnershipIndicator();
+	void applySelectedSoldierNameOwnershipColor(BattleUnit *battleUnit);
 	/// Handler for clicking the stats.
 	void btnStatsClick(Action *action);
 	/// Handler for clicking the left hand item button.

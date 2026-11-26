@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-08.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -76,6 +81,8 @@ public:
 	/// Gets a certain cost in the inventory.
 	int getCost(RuleInventory *slot) const;
 	int getListOrder() const;
+	/// All destination slot ids to TU costs for moving an item from this section (ruleset `costs` map).
+	const std::map<std::string, int> &getTransferCosts() const { return _costs; }
 };
 
 }

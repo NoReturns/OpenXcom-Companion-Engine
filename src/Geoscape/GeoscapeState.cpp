@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-04 through 2026-11-15.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -35,6 +40,9 @@
 #include "../Interface/TextButton.h"
 #include "../Engine/Timer.h"
 #include "../Savegame/GameTime.h"
+#include "../Engine/CompanionRulesReferenceExport.h"
+#include "../Engine/CompanionBaseIntelligenceExport.h"
+#include "../Engine/CompanionOnDemandRelayOverlay.h"
 #include "../Savegame/SavedGame.h"
 #include "../Savegame/Base.h"
 #include "../Savegame/BaseFacility.h"
@@ -207,6 +215,8 @@ GeoscapeState::GeoscapeState() : _pause(false), _zoomInEffectDone(false), _zoomO
 	add(_sideBottom, "button", "geoscape");
 
 	add(_txtFunds, "text", "geoscape");
+	CompanionOnDemandRelayOverlay::createUi(this, &_companionRelayUi, "geoscape");
+	_companionRelayUi.btnSend->onMouseClick((ActionHandler)&GeoscapeState::btnCompanionSendClick);
 	add(_txtHour, "text", "geoscape");
 	add(_txtHourSep, "text", "geoscape");
 	add(_txtMin, "text", "geoscape");
@@ -426,6 +436,10 @@ void GeoscapeState::blit()
  */
 void GeoscapeState::handle(Action *action)
 {
+	if (CompanionOnDemandRelayOverlay::tryConsumeRelayMouseAction(this, action, &_companionRelayUi))
+	{
+		return;
+	}
 	if (_dogfights.size() == _minimizedDogfights)
 	{
 		State::handle(action);
@@ -481,6 +495,17 @@ void GeoscapeState::handle(Action *action)
 				popup(new LoadGameState(OPT_GEOSCAPE, SAVE_QUICK, _palette));
 			}
 		}
+		if ((SDL_GetModState() & KMOD_CTRL) != 0
+		    && (SDL_GetModState() & KMOD_SHIFT) != 0
+		    && action->getDetails()->key.keysym.sym == SDLK_r)
+		{
+			CompanionRulesReferenceExport::tryExport(_game->getSavedGame(), _game->getMod());
+		}
+		// F7 is the default FPS counter; use F8 for Companion base intelligence (manual export).
+		else if (action->getDetails()->key.keysym.sym == SDLK_F8)
+		{
+			CompanionBaseIntelligenceExport::tryExport(_game->getSavedGame(), _game->getMod());
+		}
 	}
 	if (!_dogfights.empty())
 	{
@@ -499,6 +524,11 @@ void GeoscapeState::handle(Action *action)
 void GeoscapeState::init()
 {
 	State::init();
+	CompanionOnDemandRelayOverlay::layoutForGeoscapeGlobe(
+		&_companionRelayUi,
+		_globe->getX(),
+		_globe->getY(),
+		_globe->getWidth());
 	timeDisplay();
 
 	_globe->onMouseClick((ActionHandler)&GeoscapeState::globeClick);
@@ -550,6 +580,8 @@ void GeoscapeState::init()
 void GeoscapeState::think()
 {
 	State::think();
+
+	CompanionOnDemandRelayOverlay::tick(&_companionRelayUi);
 
 	_zoomInEffectTimer->think(this, 0);
 	_zoomOutEffectTimer->think(this, 0);
@@ -2740,6 +2772,12 @@ void GeoscapeState::resize(int &dX, int &dY)
 bool GeoscapeState::buttonsDisabled()
 {
 	return _zoomInEffectTimer->isRunning() || _zoomOutEffectTimer->isRunning();
+}
+
+void GeoscapeState::btnCompanionSendClick(Action *)
+{
+	CompanionOnDemandRelayOverlay::onStrategicSendPressed(
+		_game->getSavedGame(), _game->getMod());
 }
 
 }

@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-03 through 2026-11-04.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -54,6 +59,8 @@
 #include "../Mod/RuleRegion.h"
 #include "MissionStatistics.h"
 #include "SoldierDeath.h"
+#include "../Engine/CompanionCampaignIdentityCore.h"
+#include "../Engine/CompanionCampaignOwnershipCore.h"
 
 namespace OpenXcom
 {
@@ -371,6 +378,8 @@ void SavedGame::load(const std::string &filename, Mod *mod)
 	_globeLat = doc["globeLat"].as<double>(_globeLat);
 	_globeZoom = doc["globeZoom"].as<int>(_globeZoom);
 	_ids = doc["ids"].as< std::map<std::string, int> >(_ids);
+	_companionAiSoldierIds.clear();
+	CompanionCampaignIdentityCore::loadCompanionCampaignId(doc, &_companionCampaignId);
 
 	for (YAML::const_iterator i = doc["countries"].begin(); i != doc["countries"].end(); ++i)
 	{
@@ -554,6 +563,8 @@ void SavedGame::load(const std::string &filename, Mod *mod)
 		_battleGame = new SavedBattleGame();
 		_battleGame->load(battle, mod, this);
 	}
+	CompanionCampaignOwnershipCore::loadCompanionAssignments(doc, &_companionAiSoldierIds);
+	syncCompanionSoldierOwnershipPersistedSnapshot();
 }
 
 /**
@@ -621,6 +632,9 @@ void SavedGame::save(const std::string &filename) const
 	node["globeLat"] = serializeDouble(_globeLat);
 	node["globeZoom"] = _globeZoom;
 	node["ids"] = _ids;
+	ensureCompanionCampaignId();
+	CompanionCampaignIdentityCore::writeCompanionCampaignId(&node, _companionCampaignId);
+	CompanionCampaignOwnershipCore::writeCompanionAssignments(&node, _companionAiSoldierIds);
 	for (std::vector<Country*>::const_iterator i = _countries.begin(); i != _countries.end(); ++i)
 	{
 		node["countries"].push_back((*i)->save());
@@ -708,6 +722,9 @@ void SavedGame::save(const std::string &filename) const
 	// Everything went fine, delete the temp
 	// We don't care if this fails
 	CrossPlatform::deleteFile(tmpPath);
+	// Companion ownership unsaved UI tracks last on-disk campaign save only (M1-23E).
+	// Earlier failures throw Exception; SaveGameState catches and leaves snapshot unchanged.
+	syncCompanionSoldierOwnershipPersistedSnapshot();
 }
 
 /**
@@ -717,6 +734,97 @@ void SavedGame::save(const std::string &filename) const
 std::string SavedGame::getName() const
 {
 	return _name;
+}
+
+void SavedGame::ensureCompanionCampaignId() const
+{
+	if (_companionCampaignId.empty())
+	{
+		_companionCampaignId = CompanionCampaignIdentityCore::makeCampaignId();
+	}
+}
+
+const std::string &SavedGame::getCompanionCampaignId() const
+{
+	return _companionCampaignId;
+}
+
+bool SavedGame::isLiveRosterSoldier(int soldierId) const
+{
+	if (soldierId <= 0)
+	{
+		return false;
+	}
+	for (std::vector<Base*>::const_iterator i = _bases.begin(); i != _bases.end(); ++i)
+	{
+		for (std::vector<Soldier*>::const_iterator j = (*i)->getSoldiers()->begin(); j != (*i)->getSoldiers()->end(); ++j)
+		{
+			if ((*j)->getId() == soldierId)
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+CompanionSoldierOwnershipCore::SoldierControlMode SavedGame::getCompanionSoldierOwnership(int soldierId) const
+{
+	return CompanionCampaignOwnershipCore::resolveCampaignSoldierControlMode(
+		_companionAiSoldierIds, soldierId, isLiveRosterSoldier(soldierId));
+}
+
+bool SavedGame::assignCompanionSoldierToAi(int soldierId)
+{
+	if (!isLiveRosterSoldier(soldierId))
+	{
+		return false;
+	}
+	_companionAiSoldierIds.insert(soldierId);
+	if (_battleGame != 0)
+	{
+		_battleGame->assignCompanionTacticalSoldierToAi(soldierId);
+	}
+	return true;
+}
+
+bool SavedGame::reclaimCompanionSoldierForHuman(int soldierId)
+{
+	if (soldierId <= 0)
+	{
+		return false;
+	}
+	_companionAiSoldierIds.erase(soldierId);
+	if (_battleGame != 0)
+	{
+		_battleGame->reclaimCompanionTacticalSoldierForHuman(soldierId);
+	}
+	return true;
+}
+
+std::map<int, CompanionSoldierOwnershipCore::SoldierControlMode> SavedGame::getCompanionSoldierOwnershipAssignments() const
+{
+	std::map<int, CompanionSoldierOwnershipCore::SoldierControlMode> out;
+	for (std::set<int>::const_iterator it = _companionAiSoldierIds.begin(); it != _companionAiSoldierIds.end(); ++it)
+	{
+		out[*it] = CompanionSoldierOwnershipCore::CONTROL_AI;
+	}
+	return out;
+}
+
+void SavedGame::syncCompanionSoldierOwnershipPersistedSnapshot() const
+{
+	_companionAiSoldierIdsAtLastSave = _companionAiSoldierIds;
+}
+
+bool SavedGame::hasUnsavedCompanionSoldierOwnershipChanges() const
+{
+	return CompanionCampaignOwnershipCore::hasUnsavedCompanionSoldierAssignments(_companionAiSoldierIds, _companionAiSoldierIdsAtLastSave);
+}
+
+bool SavedGame::isCompanionSoldierOwnershipUnsaved(int soldierId) const
+{
+	return CompanionCampaignOwnershipCore::isCompanionSoldierAssignmentUnsaved(_companionAiSoldierIds, _companionAiSoldierIdsAtLastSave, soldierId);
 }
 
 /**

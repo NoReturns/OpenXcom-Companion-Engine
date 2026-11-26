@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-08 through 2026-11-15.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -32,6 +37,7 @@
 #include "../Savegame/BattleItem.h"
 #include "../Savegame/BattleUnit.h"
 #include "../Engine/RNG.h"
+#include "../Engine/CompanionPerceptionLog.h"
 #include "BattlescapeState.h"
 #include "../Mod/MapDataSet.h"
 #include "../Mod/Unit.h"
@@ -291,6 +297,10 @@ bool TileEngine::calculateFOV(BattleUnit *unit)
 							{
 								visibleUnit->getTile()->setVisible(+1);
 								visibleUnit->setVisible(true);
+								if (visibleUnit->getOriginalFaction() == FACTION_HOSTILE)
+								{
+									_save->getCompanionPerceptionLog().noteHostileVisibility(_save, visibleUnit, true);
+								}
 							}
 							if ((visibleUnit->getFaction() == FACTION_HOSTILE && unit->getFaction() == FACTION_PLAYER)
 								|| (visibleUnit->getFaction() != FACTION_HOSTILE && unit->getFaction() == FACTION_HOSTILE))
@@ -601,6 +611,10 @@ bool TileEngine::canTargetUnit(Position *originVoxel, Tile *tile, Position *scan
 			int test = calculateLine(*originVoxel, *scanVoxel, false, &_trajectory, excludeUnit, true, false);
 			if (test == V_UNIT)
 			{
+				if (_trajectory.empty())
+				{
+					continue;
+				}
 				for (int x = 0; x <= targetSize; ++x)
 				{
 					for (int y = 0; y <= targetSize; ++y)
@@ -932,6 +946,10 @@ std::vector<std::pair<BattleUnit *, int> > TileEngine::getSpottingUnits(BattleUn
 					if ((*i)->getFaction() == FACTION_PLAYER)
 					{
 						unit->setVisible(true);
+						if (unit->getOriginalFaction() == FACTION_HOSTILE)
+						{
+							_save->getCompanionPerceptionLog().noteHostileVisibility(_save, unit, true);
+						}
 					}
 					(*i)->addToVisibleUnits(unit);
 					int attackType = determineReactionType(*i, unit);
@@ -1078,6 +1096,7 @@ bool TileEngine::tryReaction(BattleUnit *unit, BattleUnit *target, int attackTyp
 
 		if (action.targeting && unit->spendTimeUnits(action.TU))
 		{
+			action.reactionFire = true;
 			action.TU = 0;
 			if (action.type == BA_HIT)
 			{

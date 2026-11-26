@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-08 through 2026-11-19.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -47,7 +52,10 @@
 #include "../Interface/NumberText.h"
 #include "../Interface/Text.h"
 #include "../fmath.h"
-
+#include "../Engine/CompanionPerceptionLog.h"
+#include "../Engine/CompanionPerceptionLogCore.h"
+#include "../Engine/CompanionTacticalHoverCoordsCore.h"
+#include <string>
 
 /*
   1) Map origin is top corner.
@@ -64,6 +72,37 @@
 
 namespace OpenXcom
 {
+
+namespace
+{
+
+void companionNoteDrawnProjectileVoxel(
+	SavedBattleGame *save,
+	TileEngine *tileEngine,
+	Camera *camera,
+	bool projectileInFov,
+	Position voxelPos)
+{
+	if (save == 0 || save->getDebugMode())
+	{
+		return;
+	}
+	const Position mapTile(voxelPos.x / 16, voxelPos.y / 16, voxelPos.z / 24);
+	Tile *tile = save->getTile(mapTile);
+	CompanionPerceptionLogCore::ProjectileDirectionSampleInput input = {};
+	input.debugMode = false;
+	input.projectileInFov = projectileInFov;
+	input.tileInFriendlySight = tile != 0 && tile->getVisible() > 0;
+	input.voxelRenderable = tileEngine != 0 && tileEngine->isVoxelVisible(voxelPos);
+	input.onTacticalViewport = camera != 0 && camera->isOnScreen(mapTile, false, 0, false);
+	if (!CompanionPerceptionLogCore::shouldAcceptProjectileDirectionSample(input))
+	{
+		return;
+	}
+	save->getCompanionPerceptionLog().noteProjectileDirectionSample(save, mapTile);
+}
+
+} // namespace
 
 /**
  * Sets up a map with the specified size and position.
@@ -114,6 +153,13 @@ Map::Map(Game *game, int width, int height, int x, int y, int visibleMapHeight) 
 	_txtAccuracy->setPalette(_game->getScreen()->getPalette());
 	_txtAccuracy->setHighContrast(true);
 	_txtAccuracy->initText(_game->getMod()->getFont("FONT_BIG"), _game->getMod()->getFont("FONT_SMALL"), _game->getLanguage());
+
+	_txtHoverCoords = new Text(96, 9, 0, 0);
+	_txtHoverCoords->setSmall();
+	_txtHoverCoords->setPalette(_game->getScreen()->getPalette());
+	_txtHoverCoords->setHighContrast(true);
+	_txtHoverCoords->setColor(Palette::blockOffset(15 - 1) - 1);
+	_txtHoverCoords->initText(_game->getMod()->getFont("FONT_BIG"), _game->getMod()->getFont("FONT_SMALL"), _game->getLanguage());
 }
 
 /**
@@ -128,6 +174,7 @@ Map::~Map()
 	delete _message;
 	delete _camera;
 	delete _txtAccuracy;
+	delete _txtHoverCoords;
 }
 
 /**
@@ -677,7 +724,10 @@ void Map::drawTerrain(Surface *surface)
 					unit = tile->getUnit();
 
 					// Draw cursor back
-					if (_cursorType != CT_NONE && _selectorX > itX - _cursorSize && _selectorY > itY - _cursorSize && _selectorX < itX+1 && _selectorY < itY+1 && !_save->getBattleState()->getMouseOverIcons())
+					{
+						BattlescapeState *battleState = _save->getBattleState();
+						const bool mouseOverIcons = battleState != 0 && battleState->getMouseOverIcons();
+						if (_cursorType != CT_NONE && _selectorX > itX - _cursorSize && _selectorY > itY - _cursorSize && _selectorX < itX+1 && _selectorY < itY+1 && !mouseOverIcons)
 					{
 						if (_camera->getViewLevel() == itZ)
 						{
@@ -704,6 +754,7 @@ void Map::drawTerrain(Surface *surface)
 							tmpSurface = _game->getMod()->getSurfaceSet("CURSOR.PCK")->getFrame(frameNumber);
 							tmpSurface->blitNShade(surface, screenPosition.x, screenPosition.y, 0);
 						}
+					}
 					}
 
 					// special handling for a moving unit in background of tile.
@@ -805,6 +856,7 @@ void Map::drawTerrain(Surface *surface)
 								_save->getTileEngine()->isVoxelVisible(voxelPos))
 							{
 								_camera->convertVoxelToScreen(voxelPos, &bulletPositionScreen);
+								companionNoteDrawnProjectileVoxel(_save, _save->getTileEngine(), _camera, _projectileInFOV, voxelPos);
 								tmpSurface->blitNShade(surface, bulletPositionScreen.x - 16, bulletPositionScreen.y - 26, 0);
 							}
 
@@ -853,6 +905,7 @@ void Map::drawTerrain(Surface *surface)
 											_camera->convertVoxelToScreen(voxelPos, &bulletPositionScreen);
 											bulletPositionScreen.x -= tmpSurface->getWidth() / 2;
 											bulletPositionScreen.y -= tmpSurface->getHeight() / 2;
+											companionNoteDrawnProjectileVoxel(_save, _save->getTileEngine(), _camera, _projectileInFOV, voxelPos);
 											tmpSurface->blitNShade(surface, bulletPositionScreen.x, bulletPositionScreen.y, 0);
 										}
 									}
@@ -966,7 +1019,10 @@ void Map::drawTerrain(Surface *surface)
 						}
 					}
 					// Draw cursor front
-					if (_cursorType != CT_NONE && _selectorX > itX - _cursorSize && _selectorY > itY - _cursorSize && _selectorX < itX+1 && _selectorY < itY+1 && !_save->getBattleState()->getMouseOverIcons())
+					{
+						BattlescapeState *battleState = _save->getBattleState();
+						const bool mouseOverIcons = battleState != 0 && battleState->getMouseOverIcons();
+						if (_cursorType != CT_NONE && _selectorX > itX - _cursorSize && _selectorY > itY - _cursorSize && _selectorX < itX+1 && _selectorY < itY+1 && !mouseOverIcons)
 					{
 						if (_camera->getViewLevel() == itZ)
 						{
@@ -1066,6 +1122,11 @@ void Map::drawTerrain(Surface *surface)
 							tmpSurface = _game->getMod()->getSurfaceSet("CURSOR.PCK")->getFrame(frame[_cursorType] + (_animFrame / 4));
 							tmpSurface->blitNShade(surface, screenPosition.x, screenPosition.y, 0);
 						}
+						if (itX == _selectorX && itY == _selectorY && itZ == _camera->getViewLevel())
+						{
+							drawHoverTileCoordinateLabel(surface, screenPosition.x, screenPosition.y);
+						}
+					}
 					}
 
 					// Draw waypoints if any on this tile
@@ -1301,6 +1362,36 @@ void Map::mouseOver(Action *action, State *state)
 	setSelectorPosition(_mouseX, _mouseY);
 }
 
+
+/**
+ * Draws map tile coordinates at the upper-left of the tactical selection indicator.
+ */
+void Map::drawHoverTileCoordinateLabel(Surface *surface, int screenX, int screenY)
+{
+	BattlescapeState *battleState = _save->getBattleState();
+	const bool mouseOverIcons = battleState != 0 && battleState->getMouseOverIcons();
+	const bool selectorIndicatorAvailable = _cursorType != CT_NONE && !mouseOverIcons;
+	const int viewZ = _camera->getViewLevel();
+
+	if (!CompanionTacticalHoverCoordsCore::shouldShowHoverTileCoords(
+			selectorIndicatorAvailable,
+			_selectorX, _selectorY, viewZ,
+			_save->getMapSizeX(), _save->getMapSizeY(), _save->getMapSizeZ()))
+	{
+		return;
+	}
+
+	std::string label;
+	CompanionTacticalHoverCoordsCore::formatHoverTileCoordsLabel(_selectorX, _selectorY, viewZ, &label);
+	_txtHoverCoords->setText(label);
+	_txtHoverCoords->draw();
+	int labelY = screenY;
+	if (_cursorType == CT_AIM && Options::battleUFOExtenderAccuracy)
+	{
+		labelY = screenY - 11;
+	}
+	_txtHoverCoords->blitNShade(surface, screenX, labelY, 0);
+}
 
 /**
  * Sets the selector to a certain tile on the map.

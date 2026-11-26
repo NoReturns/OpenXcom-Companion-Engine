@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-04 through 2026-11-20.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -33,6 +38,7 @@ class SavedBattleGame;
 class BattlescapeState;
 class BattleUnit;
 class BattlescapeButton;
+class TextButton;
 
 /**
  * Screen which displays soldier's inventory.
@@ -43,6 +49,9 @@ private:
 	Surface *_bg, *_soldier;
 	Text *_txtName, *_txtItem, *_txtAmmo, *_txtWeight, *_txtTus, *_txtFAcc, *_txtReact, *_txtPSkill, *_txtPStr;
 	BattlescapeButton *_btnOk, *_btnPrev, *_btnNext, *_btnUnload, *_btnGround, *_btnRank;
+	TextButton *_btnCompanionSquad;
+	TextButton *_btnCompanionMcCommand;
+	Text *_txtCompanionMcFeedback;
 	BattlescapeButton *_btnCreateTemplate, *_btnApplyTemplate;
 	Surface *_selAmmo;
 	Inventory *_inv;
@@ -78,6 +87,11 @@ public:
 	void btnCreateTemplateClick(Action *action);
 	/// Handler for clicking the Apply Template button.
 	void btnApplyTemplateClick(Action *action);
+	/// Opens the companion squad ownership panel (M1-WP7A).
+	void btnCompanionSquadClick(Action *action);
+	void btnCompanionMcCommandClick(Action *action);
+	/// Refreshes WP7B name colour and squad button after ownership changes.
+	void refreshCompanionOwnershipDisplay();
 	/// Handler for hitting the Clear Inventory hotkey.
 	void onClearInventory(Action *action);
 	/// Handler for hitting the Autoequip hotkey.
@@ -96,6 +110,8 @@ public:
 	void txtTooltipOut(Action *action);
 
 private:
+	/// Re-evaluates companion human-order policy for the selected unit (F4C).
+	bool _warnIfInventoryMutationDenied() const;
 	/// Update the visibility and icons for the template buttons
 	void _updateTemplateButtons(bool isVisible);
 	/// Refresh the hover status of the mouse

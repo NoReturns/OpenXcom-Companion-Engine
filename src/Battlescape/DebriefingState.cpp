@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-15 through 2026-11-21.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -17,6 +22,8 @@
  * along with OpenXcom.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "DebriefingState.h"
+#include "../Engine/Logger.h"
+#include "../Engine/CompanionBattleAarCapture.h"
 #include <algorithm>
 #include <functional>
 #include "CannotReequipState.h"
@@ -317,6 +324,8 @@ void DebriefingState::applyVisibility()
 
 void DebriefingState::init()
 {
+	const CompanionBattleAarCapture::TimingPoint debriefStart = CompanionBattleAarCapture::timingNow();
+	Log(LOG_INFO) << "Battle transition: DebriefingState::init entered";
 	State::init();	
 
 	if (_initDone)
@@ -325,7 +334,11 @@ void DebriefingState::init()
 	}
 	_initDone = true;
 
+	Log(LOG_INFO) << "Battle transition: prepareDebriefing begin";
+	const CompanionBattleAarCapture::TimingPoint preparationStart = CompanionBattleAarCapture::timingNow();
 	prepareDebriefing();
+	CompanionBattleAarCapture::logTiming("prepare_debriefing_total", preparationStart);
+	Log(LOG_INFO) << "Battle transition: prepareDebriefing complete";
 
 	for (std::vector<SoldierStatsEntry>::iterator i = _soldierStats.begin(); i != _soldierStats.end(); ++i)
 	{
@@ -628,7 +641,13 @@ void DebriefingState::init()
 	}
 	_promotions = _game->getSavedGame()->handlePromotions(participants);
 
+	Log(LOG_INFO) << "Battle transition: debrief after-action report begin";
+	const bool reportWritten = CompanionBattleAarDebriefAccess::tryFinalizeAndWrite(this, _game->getSavedGame());
+	CompanionBattleAarCapture::logTiming("debrief_init_through_aar_finalization", debriefStart);
+	Log(LOG_INFO) << "Battle transition: debrief after-action report written=" << reportWritten;
+	Log(LOG_INFO) << "Battle transition: tactical save destruction begin";
 	_game->getSavedGame()->setBattleGame(0);
+	Log(LOG_INFO) << "Battle transition: tactical save destruction complete";
 
 	if (_positiveScore)
 	{
@@ -643,6 +662,8 @@ void DebriefingState::init()
 		_game->pushState(new ErrorMessageState(tr("STR_ALIEN_DIES_NO_ALIEN_CONTAINMENT_FACILITY"), _palette, _game->getMod()->getInterface("debriefing")->getElement("errorMessage")->color, "BACK01.SCR", _game->getMod()->getInterface("debriefing")->getElement("errorPalette")->color));
 		_noContainment = false;
 	}
+	Log(LOG_INFO) << "Battle transition: DebriefingState::init complete";
+	CompanionBattleAarCapture::logTiming("debrief_init_total", debriefStart);
 }
 
 /**
@@ -726,6 +747,7 @@ void DebriefingState::btnOkClick(Action *)
 		}
 		else if (Options::autosave)
 		{
+			Log(LOG_INFO) << "Battle transition: debrief requests geoscape autosave";
 			_game->pushState(new SaveGameState(OPT_GEOSCAPE, SAVE_AUTO_GEOSCAPE, _palette));
 		}
 	}
@@ -785,6 +807,10 @@ void ClearAlienBase::operator()(AlienMission *am) const
  */
 void DebriefingState::prepareDebriefing()
 {
+	if (_game->getSavedGame() != 0)
+	{
+		CompanionBattleAarCapture::capturePhaseA(_game->getSavedGame(), _game->getSavedGame()->getSavedBattle(), _game->getMod(), _game->getLanguage());
+	}
 	for (std::vector<std::string>::const_iterator i = _game->getMod()->getItemsList().begin(); i != _game->getMod()->getItemsList().end(); ++i)
 	{
 		RuleItem *rule = _game->getMod()->getItem(*i);

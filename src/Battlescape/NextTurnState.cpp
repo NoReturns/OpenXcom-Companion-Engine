@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-21.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -17,6 +22,7 @@
  * along with OpenXcom.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include "NextTurnState.h"
+#include "../Engine/Logger.h"
 #include "../Engine/Game.h"
 #include "../Engine/Options.h"
 #include "../Engine/Timer.h"
@@ -168,12 +174,15 @@ void NextTurnState::think()
  */
 void NextTurnState::close()
 {
+	Log(LOG_INFO) << "Battle transition: NextTurnState::close begin turn=" << _battleGame->getTurn()
+		<< " side=" << _battleGame->getSide();
 	_battleGame->getBattleGame()->cleanupDeleted();
 	_game->popState();
 
 	int liveAliens = 0;
 	int liveSoldiers = 0;
 	_state->getBattleGame()->tallyUnits(liveAliens, liveSoldiers);
+	Log(LOG_INFO) << "Battle transition: NextTurnState tally aliens=" << liveAliens << " soldiers=" << liveSoldiers;
 
 	if ((_battleGame->getObjectiveType() != MUST_DESTROY && liveAliens == 0) || liveSoldiers == 0)		// not the final mission and all aliens dead.
 	{
@@ -186,8 +195,10 @@ void NextTurnState::close()
 		// Autosave every set amount of turns
 		if ((_battleGame->getTurn() == 1 || _battleGame->getTurn() % Options::autosaveFrequency == 0) && _battleGame->getSide() == FACTION_PLAYER)
 		{
+			Log(LOG_INFO) << "Battle transition: NextTurnState requests tactical autosave";
 			_state->autosave();
 		}
+		Log(LOG_INFO) << "Battle transition: NextTurnState resumes battle";
 	}
 }
 

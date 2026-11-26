@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-02 through 2026-11-21.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -17,6 +22,7 @@
  * along with OpenXcom.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <sstream>
+#include <algorithm>
 #include "BattlescapeGame.h"
 #include "BattlescapeState.h"
 #include "Map.h"
@@ -37,15 +43,16 @@
 #include "Pathfinding.h"
 #include "../Mod/AlienDeployment.h"
 #include "../Engine/Game.h"
+#include "../Savegame/SavedGame.h"
 #include "../Engine/Language.h"
 #include "../Engine/Sound.h"
 #include "../Mod/Mod.h"
 #include "../Interface/Cursor.h"
-#include "../Savegame/SavedGame.h"
 #include "../Savegame/SavedBattleGame.h"
 #include "../Savegame/Tile.h"
 #include "../Savegame/BattleUnit.h"
 #include "../Savegame/BattleItem.h"
+#include "../Engine/CompanionPerceptionLog.h"
 #include "../Mod/RuleItem.h"
 #include "../Mod/RuleInventory.h"
 #include "../Mod/Armor.h"
@@ -55,20 +62,81 @@
 #include "InfoboxOKState.h"
 #include "UnitFallBState.h"
 #include "../Engine/Logger.h"
+#include "../Engine/CompanionSnapshot.h"
+#include "../Engine/CompanionCommandRuntime.h"
+#include "../Engine/CompanionWalkStopTokens.h"
+#include "../Engine/CompanionRelayPublicationFreshnessCore.h"
+#include "../Engine/CompanionCommandRuntimeSupport.h"
+#include "../Engine/CompanionCommandCore.h"
+#include "../Engine/CompanionBriefingRequest.h"
+#include "../Engine/CompanionBriefingTestSupport.h"
+#include "../Engine/CompanionOnDemandRelayCore.h"
+#include "../Engine/CompanionOnDemandRelayOverlay.h"
+#include "../Engine/CompanionTacticalAuthorityCore.h"
+#include "../Engine/CompanionTacticalHwpAuthorityCore.h"
+#include "../Engine/CompanionTacticalMcHostileAuthorityCore.h"
+#include "../Engine/CompanionMedikitExecutionCore.h"
+#include "../Engine/CompanionMindProbeExecutionCore.h"
+#include "../Engine/CompanionPsiExecutionCore.h"
+#include "../Engine/CompanionMeleeExecutionCore.h"
+#include "../Engine/CompanionTurnFaceExecutionCore.h"
+#include "../Engine/CompanionHwpTurnExecutionCore.h"
+#include "../Engine/CompanionTuVisibilityCore.h"
+#include "../Engine/CompanionSoldierOwnershipCore.h"
+#include "../Engine/CompanionPerceptionLog.h"
+#include "../Engine/CompanionGroundInventoryCore.h"
 #include "../Savegame/BattleUnitStatistics.h"
+#include "../Savegame/Soldier.h"
 #include "../fmath.h"
+#include <map>
 
 namespace OpenXcom
 {
 
 bool BattlescapeGame::_debugPlay = false;
 
+namespace
+{
+
+static bool companionInventoryOverlapItems(BattleUnit *unit, BattleItem *movingItem,
+	RuleInventory *destSlot, int destX, int destY)
+{
+	if (unit == 0 || movingItem == 0 || destSlot == 0)
+	{
+		return true;
+	}
+	if (destSlot->getType() == INV_GROUND)
+	{
+		return true;
+	}
+	for (std::vector<BattleItem*>::const_iterator i = unit->getInventory()->begin();
+	     i != unit->getInventory()->end(); ++i)
+	{
+		if (*i == 0 || *i == movingItem)
+		{
+			continue;
+		}
+		// Nested magazines use no inventory slot; they do not occupy grid cells.
+		if ((*i)->getSlot() == 0)
+		{
+			continue;
+		}
+		if ((*i)->getSlot() == destSlot && (*i)->occupiesSlot(destX, destY, movingItem))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+} // namespace
+
 /**
  * Initializes all the elements in the Battlescape screen.
  * @param save Pointer to the save game.
  * @param parentState Pointer to the parent battlescape state.
  */
-BattlescapeGame::BattlescapeGame(SavedBattleGame *save, BattlescapeState *parentState) : _save(save), _parentState(parentState), _playerPanicHandled(true), _AIActionCounter(0), _AISecondMove(false), _playedAggroSound(false), _endTurnRequested(false), _endTurnProcessed(false)
+BattlescapeGame::BattlescapeGame(SavedBattleGame *save, BattlescapeState *parentState) : _save(save), _parentState(parentState), _companionProjectileHarnessMap(0), _playerPanicHandled(true), _AIActionCounter(0), _AISecondMove(false), _playedAggroSound(false), _endTurnRequested(false), _endTurnProcessed(false), _companionBriefingPending(false)
 {
 
 	_currentAction.actor = 0;
@@ -77,7 +145,10 @@ BattlescapeGame::BattlescapeGame(SavedBattleGame *save, BattlescapeState *parent
 
 	_debugPlay = false;
 
-	checkForCasualties(0, 0, true);
+	if (_parentState != 0)
+	{
+		checkForCasualties(0, 0, true);
+	}
 	cancelCurrentAction();
 }
 
@@ -147,6 +218,17 @@ void BattlescapeGame::think()
 			}
 		}
 	}
+	tryFulfillCompanionBriefing(true);
+	if (CompanionCommandRuntimeSupport::shouldRunCompanionCommandTickDuringThink(
+		_save->getSide() == FACTION_PLAYER,
+		_save->getDebugMode(),
+		_save->getUnitsFalling(),
+		_states.empty(),
+		isBusy(),
+		CompanionCommandRuntime::isMoveInFlight()))
+	{
+		tickCompanionCommand(true);
+	}
 }
 
 /**
@@ -154,6 +236,34 @@ void BattlescapeGame::think()
  */
 void BattlescapeGame::init()
 {
+	SavedGame *campaign = _save->getGeoscapeSave();
+	_save->ensureCompanionTacticalOwnershipInitialized(campaign);
+	CompanionCommandRuntime::onBattleCompanionBindingContext(_save);
+	const std::string &companionSessionId = _save->getCompanionEventLog().getSessionId();
+	if (companionSessionId.empty())
+	{
+		_save->getCompanionEventLog().beginSession();
+		const std::string &newSessionId = _save->getCompanionEventLog().getSessionId();
+		_save->getCompanionPerceptionLog().beginSession(newSessionId);
+		_save->getCompanionGroundItemMemory().beginSession(newSessionId);
+		_save->getCompanionMindProbeMemory().beginSession(newSessionId);
+	}
+	else
+	{
+		if (_save->getCompanionPerceptionLog().getSessionId() != companionSessionId)
+		{
+			_save->getCompanionPerceptionLog().syncSessionId(companionSessionId);
+		}
+		if (_save->getCompanionGroundItemMemory().getSessionId() != companionSessionId)
+		{
+			_save->getCompanionGroundItemMemory().syncSessionId(companionSessionId);
+		}
+		if (_save->getCompanionMindProbeMemory().getSessionId() != companionSessionId)
+		{
+			_save->getCompanionMindProbeMemory().syncSessionId(companionSessionId);
+		}
+	}
+	CompanionSnapshot::tryPublishSoldierControl(_save, campaign);
 	if (_save->getSide() == FACTION_PLAYER && _save->getTurn() > 1)
 	{
 		_playerPanicHandled = false;
@@ -339,6 +449,11 @@ bool BattlescapeGame::kneel(BattleUnit *bu)
 			getMap()->cacheUnits();
 			_parentState->updateSoldierInfo();
 			getTileEngine()->checkReactionFire(bu);
+			if (bu->getFaction() == FACTION_PLAYER
+			    && (_save->getSide() == FACTION_PLAYER || _debugPlay))
+			{
+				CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+			}
 			return true;
 		}
 		else
@@ -354,6 +469,8 @@ bool BattlescapeGame::kneel(BattleUnit *bu)
  */
 void BattlescapeGame::endTurn()
 {
+	Log(LOG_INFO) << "Battle transition: endTurn begin turn=" << _save->getTurn()
+		<< " side=" << _save->getSide() << " alreadyProcessed=" << _endTurnProcessed;
 	_debugPlay = false;
 	_currentAction.type = BA_NONE;
 	getMap()->getWaypoints()->clear();
@@ -380,6 +497,7 @@ void BattlescapeGame::endTurn()
 				{
 					if ((*it)->getRules()->getBattleType() == BT_GRENADE && (*it)->getFuseTimer() == 0)  // it's a grenade to explode now
 					{
+						Log(LOG_INFO) << "Battle transition: endTurn queues ground grenade explosion";
 						p.x = _save->getTiles()[i]->getPosition().x * 16 + 8;
 						p.y = _save->getTiles()[i]->getPosition().y * 16 + 8;
 						p.z = _save->getTiles()[i]->getPosition().z * 24 - _save->getTiles()[i]->getTerrainLevel();
@@ -397,6 +515,7 @@ void BattlescapeGame::endTurn()
 	Tile *t = _save->getTileEngine()->checkForTerrainExplosions();
 	if (t)
 	{
+		Log(LOG_INFO) << "Battle transition: endTurn queues terrain explosion before side change";
 		Position p = Position(t->getPosition().x * 16, t->getPosition().y * 16, t->getPosition().z * 24);
 		statePushNext(new ExplosionBState(this, p, 0, 0, t));
 		statePushBack(0);
@@ -417,10 +536,22 @@ void BattlescapeGame::endTurn()
 		}
 
 
+		const bool endingPlayerTurn = _save->getSide() == FACTION_PLAYER;
+		Log(LOG_INFO) << "Battle transition: SavedBattleGame::endTurn begin";
 		_save->endTurn();
+		Log(LOG_INFO) << "Battle transition: side changed turn=" << _save->getTurn() << " side=" << _save->getSide();
+		if (endingPlayerTurn && _save->consumeCompanionMcHostileRepublishPending())
+		{
+			SavedGame *campaign = _save->getGeoscapeSave();
+			if (campaign != 0 && CompanionOnDemandRelayCore::companionSnapshotPathConfigured())
+			{
+				CompanionSnapshot::tryExport(_save, 0, getMod());
+			}
+		}
 		t = _save->getTileEngine()->checkForTerrainExplosions();
 		if (t)
 		{
+			Log(LOG_INFO) << "Battle transition: endTurn queues terrain explosion after side change";
 			Position p = Position(t->getPosition().x * 16, t->getPosition().y * 16, t->getPosition().z * 24);
 			statePushNext(new ExplosionBState(this, p, 0, 0, t));
 			statePushBack(0);
@@ -440,7 +571,9 @@ void BattlescapeGame::endTurn()
 		getMap()->setCursorType(CT_NONE);
 	}
 
+	Log(LOG_INFO) << "Battle transition: endTurn casualty check begin";
 	checkForCasualties(0, 0, false, false);
+	Log(LOG_INFO) << "Battle transition: endTurn casualty check complete";
 
 	// turn off MCed alien lighting.
 	_save->getTileEngine()->calculateUnitLighting();
@@ -480,6 +613,7 @@ void BattlescapeGame::endTurn()
 		}
 	}
 
+	Log(LOG_INFO) << "Battle transition: endTurn tally aliens=" << liveAliens << " soldiers=" << liveSoldiers;
 	if (_save->allObjectivesDestroyed() && _save->getObjectiveType() == MUST_DESTROY)
 	{
 		_parentState->finishBattle(false, liveSoldiers);
@@ -523,7 +657,9 @@ void BattlescapeGame::endTurn()
 	if ((_save->getSide() != FACTION_NEUTRAL || battleComplete)
 		&& _endTurnRequested)
 	{
+		Log(LOG_INFO) << "Battle transition: creating NextTurnState";
 		_parentState->getGame()->pushState(new NextTurnState(_save, _parentState));
+		Log(LOG_INFO) << "Battle transition: NextTurnState pushed";
 	}
 	_endTurnRequested = false;
 }
@@ -633,10 +769,13 @@ void BattlescapeGame::checkForCasualties(BattleItem *murderweapon, BattleUnit *o
 			}
 		}
 
+		BattleUnit *fatalActor = murderer;
+		bool mindControlKillCredit = false;
 		if (murderer && killStat.status != STATUS_IGNORE_ME)
 		{
 			if (murderer->getFaction() == FACTION_PLAYER && murderer->getOriginalFaction() != FACTION_PLAYER)
 			{
+				mindControlKillCredit = true;
 				// This must be a mind controlled unit. Find out who mind controlled him and award the kill to that unit.
 				for (std::vector<BattleUnit*>::iterator i = _save->getUnits()->begin(); i != _save->getUnits()->end(); ++i)
 				{
@@ -665,6 +804,19 @@ void BattlescapeGame::checkForCasualties(BattleItem *murderweapon, BattleUnit *o
 		{
 			if ((*j)->getHealth() == 0)
 			{
+				if (killStat.status == STATUS_DEAD)
+				{
+					const bool fatalWoundBleedOutPath = murderweapon == 0 && !hiddenExplosion && !terrainExplosion;
+					const bool terrainExplosionWithoutActor = terrainExplosion && fatalActor == 0;
+					_save->getCompanionPerceptionLog().tryRecordCombatCasualtyAttributed(
+						_save,
+						victim,
+						fatalActor,
+						mindControlKillCredit,
+						fatalWoundBleedOutPath,
+						terrainExplosionWithoutActor,
+						hiddenExplosion);
+				}
 				if ((*j)->getStatus() == STATUS_UNCONSCIOUS)
 				{
 					noCorpse = true;
@@ -829,7 +981,11 @@ void BattlescapeGame::handleNonTargetAction()
 		}
 		else if (_currentAction.type == BA_PRIME && _currentAction.value > -1)
 		{
-			if (_currentAction.actor->spendTimeUnits(_currentAction.TU))
+			if (warnIfHumanPlayerOrderDenied(_currentAction.actor))
+			{
+				_currentAction.type = BA_NONE;
+			}
+			else if (_currentAction.actor->spendTimeUnits(_currentAction.TU))
 			{
 				_parentState->warning("STR_GRENADE_IS_ACTIVATED");
 				_currentAction.weapon->setFuseTimer(_currentAction.value);
@@ -845,7 +1001,11 @@ void BattlescapeGame::handleNonTargetAction()
 		}
 		else if (_currentAction.type == BA_HIT)
 		{
-			if (_currentAction.actor->spendTimeUnits(_currentAction.TU))
+			if (warnIfHumanPlayerOrderDenied(_currentAction.actor))
+			{
+				_currentAction.type = BA_NONE;
+			}
+			else if (_currentAction.actor->spendTimeUnits(_currentAction.TU))
 			{
 				statePushBack(new MeleeAttackBState(this, _currentAction));
 			}
@@ -930,7 +1090,11 @@ void BattlescapeGame::handleState()
 		{
 			_states.front()->think();
 		}
-		getMap()->invalidate(); // redraw map
+		Map *map = getMap();
+		if (map != 0)
+		{
+			map->invalidate(); // redraw map
+		}
 	}
 }
 
@@ -1008,11 +1172,64 @@ void BattlescapeGame::popState()
 
 	BattleAction action = _states.front()->getAction();
 
+	if (action.actor != 0 && action.playerOrdered &&
+	    (action.type == BA_SNAPSHOT || action.type == BA_AUTOSHOT || action.type == BA_AIMEDSHOT))
+	{
+		CompanionCommandRuntime::noteSnapShotBattleActionPop(action.actor->getId(), action.result);
+	}
+	if (action.actor != 0 && action.playerOrdered &&
+	    (action.type == BA_THROW || action.type == BA_LAUNCH))
+	{
+		CompanionCommandRuntime::noteThrowBattleActionPop(action.actor->getId(), action.result);
+	}
+	if (action.actor != 0 && action.playerOrdered && action.type == BA_WALK)
+	{
+		CompanionCommandRuntime::noteWalkBattleActionPop(action.actor->getId(), action.result);
+	}
+	if (action.actor != 0 && action.playerOrdered && action.type == BA_HIT && action.companionRelayMelee)
+	{
+		CompanionCommandRuntime::noteMeleeBattleActionPop(action.actor->getId(), action.result);
+	}
+
 	if (action.actor && !action.result.empty() && action.actor->getFaction() == FACTION_PLAYER
 		&& _playerPanicHandled && (_save->getSide() == FACTION_PLAYER || _debugPlay))
 	{
-		_parentState->warning(action.result);
-		actionFailed = true;
+		const bool companionWalkStopToken = action.type == BA_WALK
+		    && CompanionWalkStopTokens::isWalkStopActionResult(action.result);
+		if (!companionWalkStopToken && _parentState != 0)
+		{
+			_parentState->warning(action.result);
+			actionFailed = true;
+		}
+		else if (!companionWalkStopToken)
+		{
+			actionFailed = true;
+		}
+	}
+	// M1 blue SEND: skip mutation when actionFailed (non-empty action.result warning). The engine may
+	// still have applied partial deltas (e.g. walk abort with 1 TU / facing) similar to Companion MOVE
+	// interrupt diagnostics — see testSendFreshnessRegressionFailedActionPartialMutation in relay tests.
+	if (!actionFailed && action.actor != 0 && action.playerOrdered
+	    && action.actor->getFaction() == FACTION_PLAYER
+	    && (_save->getSide() == FACTION_PLAYER || _debugPlay))
+	{
+		switch (action.type)
+		{
+		case BA_WALK:
+		case BA_THROW:
+		case BA_AUTOSHOT:
+		case BA_SNAPSHOT:
+		case BA_AIMEDSHOT:
+		case BA_HIT:
+		case BA_LAUNCH:
+		case BA_USE:
+		case BA_PRIME:
+		case BA_PANIC:
+			CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+			break;
+		default:
+			break;
+		}
 	}
 	_deleted.push_back(_states.front());
 	_states.pop_front();
@@ -1125,6 +1342,14 @@ void BattlescapeGame::popState()
 			_save->selectNextPlayerUnit(true, true);
 	}
 	_parentState->updateSoldierInfo();
+
+	tryFulfillCompanionBriefing(true);
+	tickCompanionCommand(true);
+
+	if (_states.empty() && _save->getSide() == FACTION_PLAYER && !_save->getUnitsFalling() && !_save->getDebugMode())
+	{
+		CompanionSnapshot::tryExport(_save, 0, getMod());
+	}
 }
 
 /**
@@ -1151,7 +1376,10 @@ bool BattlescapeGame::noActionsPending(BattleUnit *bu)
  */
 void BattlescapeGame::setStateInterval(Uint32 interval)
 {
-	_parentState->setStateInterval(interval);
+	if (_parentState != 0)
+	{
+		_parentState->setStateInterval(interval);
+	}
 }
 
 
@@ -1260,6 +1488,39 @@ bool BattlescapeGame::handlePanickingPlayer()
 	return true;
 }
 
+namespace
+{
+
+bool isLiveRosterSoldierIdentityForPsychObservation(const BattleUnit *unit, const SavedGame *campaign)
+{
+	if (unit == 0 || campaign == 0)
+	{
+		return false;
+	}
+	Soldier *soldier = unit->getGeoscapeSoldier();
+	if (soldier == 0 || soldier->getId() != unit->getId())
+	{
+		return false;
+	}
+	if (unit->getId() <= 0 || unit->getId() >= BattleUnit::MAX_SOLDIER_ID)
+	{
+		return false;
+	}
+	return campaign->isLiveRosterSoldier(unit->getId());
+}
+
+const char *psychPanicObserveEventType(const BattleUnit *unit, UnitStatus status, const SavedGame *campaign)
+{
+	const bool roster = isLiveRosterSoldierIdentityForPsychObservation(unit, campaign);
+	if (status == STATUS_PANICKING)
+	{
+		return roster ? "soldier_panicked_observed" : "alien_panicked_observed";
+	}
+	return roster ? "soldier_berserk_observed" : "alien_berserk_observed";
+}
+
+} // namespace
+
 /**
  * Common function for handling panicking units.
  * @return False when unit not in panicking mode.
@@ -1273,7 +1534,10 @@ bool BattlescapeGame::handlePanickingUnit(BattleUnit *unit)
 
 	// show a little infobox with the name of the unit and "... is panicking"
 	Game *game = _parentState->getGame();
-	if (unit->getVisible() || !Options::noAlienPanicMessages)
+	// Matches OpenXcom infobox gate. While panic states are on the stack, think() does not re-enter here;
+	// perception dedupe also keys panic/berserk by subject+turn (one engine episode per turn).
+	const bool uiNotificationShown = unit->getVisible() || !Options::noAlienPanicMessages;
+	if (uiNotificationShown)
 	{
 		getMap()->getCamera()->centerOnPosition(unit->getPosition());
 		if (status == STATUS_PANICKING)
@@ -1284,6 +1548,21 @@ bool BattlescapeGame::handlePanickingUnit(BattleUnit *unit)
 		{
 			game->pushState(new InfoboxState(game->getLanguage()->getString("STR_HAS_GONE_BERSERK", unit->getGender()).arg(unit->getName(game->getLanguage()))));
 		}
+		const SavedGame *campaign = _save->getGeoscapeSave();
+		std::string rosterDisplayName;
+		if (isLiveRosterSoldierIdentityForPsychObservation(unit, campaign))
+		{
+			rosterDisplayName = unit->getGeoscapeSoldier()->getName(true);
+		}
+		const int observationSerial = _save->getCompanionPerceptionLog().allocatePsychObservationSerial();
+		_save->getCompanionPerceptionLog().tryRecordPsychologicalUiNotification(
+			_save,
+			unit,
+			psychPanicObserveEventType(unit, status, campaign),
+			observationSerial,
+			uiNotificationShown,
+			unit->getVisible(),
+			rosterDisplayName);
 	}
 
 
@@ -1341,6 +1620,16 @@ bool BattlescapeGame::handlePanickingUnit(BattleUnit *unit)
   */
 bool BattlescapeGame::cancelCurrentAction(bool bForce)
 {
+	// Unit tests and companion-only harnesses construct BattlescapeGame without BattlescapeState.
+	if (_parentState == 0)
+	{
+		_currentAction = BattleAction();
+		_currentAction.actor = 0;
+		_currentAction.targeting = false;
+		_currentAction.type = BA_NONE;
+		return false;
+	}
+
 	bool bPreviewed = Options::battleNewPreviewPath != PATH_NONE;
 
 	if (_save->getPathfinding()->removePreview() && bPreviewed) return true;
@@ -1413,6 +1702,16 @@ BattleAction *BattlescapeGame::getCurrentAction()
 	return &_currentAction;
 }
 
+bool BattlescapeGame::getRearmostQueuedBattleAction(BattleAction *out) const
+{
+	if (out == 0 || _states.empty())
+	{
+		return false;
+	}
+	*out = _states.back()->getAction();
+	return true;
+}
+
 /**
  * Determines whether an action is currently going on?
  * @return true or false.
@@ -1452,13 +1751,20 @@ void BattlescapeGame::primaryAction(Position pos)
 		{
 			if (_save->selectUnit(pos) && _save->selectUnit(pos)->getFaction() != _save->getSelectedUnit()->getFaction() && _save->selectUnit(pos)->getVisible())
 			{
+				if (warnIfHumanPlayerOrderDenied(_currentAction.actor))
+				{
+					return;
+				}
 				if (!_currentAction.weapon->getRules()->isLOSRequired() ||
 					std::find(_currentAction.actor->getVisibleUnits()->begin(), _currentAction.actor->getVisibleUnits()->end(), _save->selectUnit(pos)) != _currentAction.actor->getVisibleUnits()->end())
 				{
 					if (_currentAction.actor->spendTimeUnits(_currentAction.TU))
 					{
+						BattleUnit *probed = _save->selectUnit(pos);
+						_save->getCompanionMindProbeMemory().recordSuccessfulProbe(
+							_save, _save->getGeoscapeSave(), probed, _save->getTurn());
 						_parentState->getGame()->getMod()->getSoundByDepth(_save->getDepth(), _currentAction.weapon->getRules()->getHitSound())->play(-1, getMap()->getSoundAngle(pos));
-						_parentState->getGame()->pushState (new UnitInfoState(_save->selectUnit(pos), _parentState, false, true));
+						_parentState->getGame()->pushState (new UnitInfoState(probed, _parentState, false, true));
 						cancelCurrentAction();
 					}
 					else
@@ -1476,6 +1782,11 @@ void BattlescapeGame::primaryAction(Position pos)
 		{
 			if (_save->selectUnit(pos) && _save->selectUnit(pos)->getFaction() != _save->getSelectedUnit()->getFaction() && _save->selectUnit(pos)->getVisible())
 			{
+				BattleUnit *actor = _currentAction.actor != 0 ? _currentAction.actor : _save->getSelectedUnit();
+				if (warnIfHumanPlayerOrderDenied(actor))
+				{
+					return;
+				}
 				_currentAction.TU = _currentAction.actor->getActionTUs(_currentAction.type, _currentAction.weapon);
 				_currentAction.target = pos;
 				if (!_currentAction.weapon->getRules()->isLOSRequired() ||
@@ -1502,6 +1813,11 @@ void BattlescapeGame::primaryAction(Position pos)
 		}
 		else
 		{
+			BattleUnit *actor = _currentAction.actor != 0 ? _currentAction.actor : _save->getSelectedUnit();
+			if (warnIfHumanPlayerOrderDenied(actor))
+			{
+				return;
+			}
 			_currentAction.target = pos;
 			getMap()->setCursorType(CT_NONE);
 
@@ -1513,6 +1829,7 @@ void BattlescapeGame::primaryAction(Position pos)
 
 			_parentState->getGame()->getCursor()->setVisible(false);
 			_currentAction.cameraPosition = getMap()->getCamera()->getMapOffset();
+			_currentAction.playerOrdered = true;
 			_states.push_back(new ProjectileFlyBState(this, _currentAction));
 			statePushFront(new UnitTurnBState(this, _currentAction)); // first of all turn towards the target
 		}
@@ -1535,6 +1852,11 @@ void BattlescapeGame::primaryAction(Position pos)
 		}
 		else if (playableUnitSelected())
 		{
+			BattleUnit *selected = _save->getSelectedUnit();
+			if (warnIfHumanPlayerOrderDenied(selected))
+			{
+				return;
+			}
 			bool modifierPressed = (SDL_GetModState() & KMOD_CTRL) != 0;
 			if (bPreviewed &&
 				(_currentAction.target != pos || (_save->getPathfinding()->isModifierUsed() != modifierPressed)))
@@ -1573,6 +1895,11 @@ void BattlescapeGame::primaryAction(Position pos)
  */
 void BattlescapeGame::secondaryAction(Position pos)
 {
+	BattleUnit *unit = _save->getSelectedUnit();
+	if (warnIfHumanPlayerOrderDenied(unit))
+	{
+		return;
+	}
 	//  -= turn to or open door =-
 	_currentAction.target = pos;
 	_currentAction.actor = _save->getSelectedUnit();
@@ -1585,12 +1912,17 @@ void BattlescapeGame::secondaryAction(Position pos)
  */
 void BattlescapeGame::launchAction()
 {
+	if (warnIfHumanPlayerOrderDenied(_currentAction.actor != 0 ? _currentAction.actor : _save->getSelectedUnit()))
+	{
+		return;
+	}
 	_parentState->showLaunchButton(false);
 	getMap()->getWaypoints()->clear();
 	_currentAction.target = _currentAction.waypoints.front();
 	getMap()->setCursorType(CT_NONE);
 	_parentState->getGame()->getCursor()->setVisible(false);
 	_currentAction.cameraPosition = getMap()->getCamera()->getMapOffset();
+	_currentAction.playerOrdered = true;
 	_states.push_back(new ProjectileFlyBState(this, _currentAction));
 	statePushFront(new UnitTurnBState(this, _currentAction)); // first of all turn towards the target
 }
@@ -1602,6 +1934,11 @@ void BattlescapeGame::psiButtonAction()
 {
 	if (!_currentAction.waypoints.empty()) // in case waypoints were set with a blaster launcher, avoid accidental misclick
 		return;
+	BattleUnit *unit = _save->getSelectedUnit();
+	if (warnIfHumanPlayerOrderDenied(unit))
+	{
+		return;
+	}
 	_currentAction.weapon = _save->getSelectedUnit()->getSpecialWeapon(BT_PSIAMP);
 	_currentAction.targeting = true;
 	_currentAction.type = BA_PANIC;
@@ -1621,6 +1958,10 @@ void BattlescapeGame::psiButtonAction()
  */
 void BattlescapeGame::moveUpDown(BattleUnit *unit, int dir)
 {
+	if (warnIfHumanPlayerOrderDenied(unit))
+	{
+		return;
+	}
 	_currentAction.target = unit->getPosition();
 	if (dir == Pathfinding::DIR_UP)
 	{
@@ -1645,6 +1986,9 @@ void BattlescapeGame::moveUpDown(BattleUnit *unit, int dir)
  */
 void BattlescapeGame::requestEndTurn()
 {
+	Log(LOG_INFO) << "Battle transition: requestEndTurn turn=" << _save->getTurn()
+		<< " side=" << _save->getSide() << " queuedStates=" << _states.size()
+		<< " retiredStates=" << _deleted.size();
 	cancelCurrentAction();
 	if (!_endTurnRequested)
 	{
@@ -1695,7 +2039,11 @@ BattleUnit *BattlescapeGame::convertUnit(BattleUnit *unit)
  */
 Map *BattlescapeGame::getMap()
 {
-	return _parentState->getMap();
+	if (_parentState != 0)
+	{
+		return _parentState->getMap();
+	}
+	return _companionProjectileHarnessMap;
 }
 
 /**
@@ -1731,7 +2079,44 @@ Pathfinding *BattlescapeGame::getPathfinding()
  */
 Mod *BattlescapeGame::getMod()
 {
-	return _parentState->getGame()->getMod();
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		return _parentState->getGame()->getMod();
+	}
+	if (_save != 0)
+	{
+		BattlescapeState *bs = _save->getBattleState();
+		if (bs != 0 && bs->getGame() != 0)
+		{
+			return bs->getGame()->getMod();
+		}
+		if (_save->getTestMod() != 0)
+		{
+			return _save->getTestMod();
+		}
+	}
+	return 0;
+}
+
+SavedGame *BattlescapeGame::companionCampaignSaveForValidation() const
+{
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		return _parentState->getGame()->getSavedGame();
+	}
+	if (_save != 0)
+	{
+		return _save->getGeoscapeSave();
+	}
+	return 0;
+}
+
+void BattlescapeGame::companionUpdateSoldierInfoIfUiPresent(bool checkFOV)
+{
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo(checkFOV);
+	}
 }
 
 
@@ -2173,11 +2558,17 @@ bool BattlescapeGame::checkForProximityGrenades(BattleUnit *unit)
  */
 void BattlescapeGame::cleanupDeleted()
 {
+	const std::size_t count = _deleted.size();
+	if (count == 0)
+		return;
+
+	Log(LOG_INFO) << "Battle transition: retired battle-state cleanup begin count=" << count;
 	for (std::list<BattleState*>::iterator i = _deleted.begin(); i != _deleted.end(); ++i)
 	{
 		delete *i;
 	}
 	_deleted.clear();
+	Log(LOG_INFO) << "Battle transition: retired battle-state cleanup complete";
 }
 
 /**
@@ -2221,6 +2612,3399 @@ void BattlescapeGame::autoEndBattle()
 			requestEndTurn();
 		}
 	}
+}
+
+namespace
+{
+
+void enqueueCompanionOnDemandTacticalSend(const std::string &briefingRequestId)
+{
+	std::string relayRequestId;
+	std::string error;
+	if (!CompanionOnDemandRelayCore::tryEnqueueSend(
+		"tactical", briefingRequestId.c_str(), &relayRequestId, &error))
+	{
+		Log(LOG_INFO) << "Companion on-demand send not queued: " << error;
+		return;
+	}
+	CompanionOnDemandRelayOverlay::onRelayTransactionStarted("send", relayRequestId);
+}
+
+} // namespace
+
+void BattlescapeGame::requestCompanionBriefing(bool battleInitialized)
+{
+	CompanionBriefingTestSupport::BriefingGateInput input = {};
+	input.snapshotPathConfigured = CompanionBriefingRequest::snapshotPathConfigured();
+	input.debugMode = _save->getDebugMode();
+	input.playerTurn = _save->getSide() == FACTION_PLAYER;
+	input.unitsFalling = _save->getUnitsFalling();
+	input.battleBusy = isBusy();
+	input.battleInitialized = battleInitialized;
+
+	CompanionBriefingTestSupport::BriefingPressState state = { _companionBriefingPending };
+	const CompanionBriefingTestSupport::BriefingPressOutcome outcome =
+		CompanionBriefingTestSupport::evaluateBriefingKeyPress(input, &state);
+	_companionBriefingPending = state.pending;
+
+	switch (outcome)
+	{
+	case CompanionBriefingTestSupport::BRIEFING_PRESS_IGNORED:
+		return;
+	case CompanionBriefingTestSupport::BRIEFING_PRESS_REJECTED:
+		Log(LOG_INFO) << "Companion briefing: request rejected";
+		return;
+	case CompanionBriefingTestSupport::BRIEFING_PRESS_DEFERRED:
+		Log(LOG_INFO) << "Companion briefing: deferred until idle";
+		return;
+	case CompanionBriefingTestSupport::BRIEFING_PRESS_FULFILL_NOW:
+		{
+			std::string briefingRequestId;
+			if (CompanionBriefingRequest::fulfill(_save, &briefingRequestId, getMod()))
+			{
+				_companionBriefingPending = false;
+				enqueueCompanionOnDemandTacticalSend(briefingRequestId);
+			}
+		}
+		return;
+	}
+}
+
+void BattlescapeGame::tryFulfillCompanionBriefing(bool battleInitialized)
+{
+	if (!_companionBriefingPending)
+	{
+		return;
+	}
+
+	if (_save->getDebugMode())
+	{
+		_companionBriefingPending = false;
+		Log(LOG_INFO) << "Companion briefing: pending cleared (debug mode)";
+		return;
+	}
+
+	if (!CompanionBriefingRequest::canFulfill(_save, isBusy(), battleInitialized))
+	{
+		return;
+	}
+
+	std::string briefingRequestId;
+	if (CompanionBriefingRequest::fulfill(_save, &briefingRequestId))
+	{
+		_companionBriefingPending = false;
+		enqueueCompanionOnDemandTacticalSend(briefingRequestId);
+	}
+}
+
+bool BattlescapeGame::queueCompanionPlayerOrderedWalk(BattleUnit *unit, Position dest, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+	_currentAction = BattleAction();
+	_currentAction.actor = unit;
+	_currentAction.target = dest;
+	_currentAction.type = BA_WALK;
+	_save->getPathfinding()->calculate(unit, dest);
+	if (_save->getPathfinding()->getStartDirection() == -1)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No valid path to destination.";
+		}
+		cancelCurrentAction();
+		return false;
+	}
+	if (_parentState != 0)
+	{
+		getMap()->setCursorType(CT_NONE);
+		if (_parentState->getGame() != 0)
+		{
+			_parentState->getGame()->getCursor()->setVisible(false);
+		}
+	}
+	_currentAction.playerOrdered = true;
+	statePushBack(new UnitWalkBState(this, _currentAction));
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMove(BattleUnit *unit, Position dest, std::string *rejectReason)
+{
+	if (unit == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (unit->getGeoscapeSoldier() == 0 && unit->getId() >= BattleUnit::MAX_SOLDIER_ID)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Companion MOVE is for roster soldiers only.";
+		}
+		return false;
+	}
+	return queueCompanionPlayerOrderedWalk(unit, dest, rejectReason);
+}
+
+bool BattlescapeGame::tryExecuteCompanionHwpMove(BattleUnit *unit, Position dest, std::string *rejectReason)
+{
+	if (unit == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (unit->getGeoscapeSoldier() != 0 || unit->getId() < BattleUnit::MAX_SOLDIER_ID)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "HWP_MOVE is for friendly HWPs only.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalHwpAuthorityCore::isOperationalFriendlyHwpForRemoteCommands(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "HWP is not operational.";
+		}
+		return false;
+	}
+	return queueCompanionPlayerOrderedWalk(unit, dest, rejectReason);
+}
+
+bool BattlescapeGame::tryExecuteCompanionMcMove(BattleUnit *unit, Position dest, std::string *rejectReason)
+{
+	if (unit == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (unit->getGeoscapeSoldier() != 0 || unit->getId() < BattleUnit::MAX_SOLDIER_ID)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "MC_MOVE is for mind-controlled hostiles only.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalMcHostileAuthorityCore::isOperationalMcHostileForRemoteCommands(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "MC hostile is not operational.";
+		}
+		return false;
+	}
+	return queueCompanionPlayerOrderedWalk(unit, dest, rejectReason);
+}
+
+bool BattlescapeGame::tryExecuteCompanionMcKneelDown(BattleUnit *unit, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalMcHostileAuthorityCore::isOperationalMcHostileForRemoteCommands(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor is not an operational MC hostile.";
+		}
+		return false;
+	}
+	if (unit->isKneeled())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit is already kneeling.";
+		}
+		return false;
+	}
+	if (unit->getType() != "SOLDIER" || unit->isFloating())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit cannot kneel.";
+		}
+		return false;
+	}
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+	if (!kneel(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to kneel.";
+		}
+		return false;
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMcStandUp(BattleUnit *unit, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalMcHostileAuthorityCore::isOperationalMcHostileForRemoteCommands(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor is not an operational MC hostile.";
+		}
+		return false;
+	}
+	if (!unit->isKneeled())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit is not kneeling.";
+		}
+		return false;
+	}
+	if (unit->getType() != "SOLDIER" || unit->isFloating())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit cannot stand.";
+		}
+		return false;
+	}
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+	if (!kneel(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to stand.";
+		}
+		return false;
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMcTurnFace(
+	BattleUnit *unit,
+	Position target,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	int *finalDirectionOut)
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (finalDirectionOut != 0)
+	{
+		*finalDirectionOut = -1;
+	}
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalMcHostileAuthorityCore::isOperationalMcHostileForRemoteCommands(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor is not an operational MC hostile.";
+		}
+		return false;
+	}
+
+	const Position pos = unit->getPosition();
+	if (_save->getMapSizeX() <= 0 || _save->getMapSizeY() <= 0 || _save->getMapSizeZ() <= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle map is not initialized.";
+		}
+		return false;
+	}
+	if (target.x < 0 || target.y < 0 || target.z < 0 ||
+	    target.x >= _save->getMapSizeX() || target.y >= _save->getMapSizeY() || target.z >= _save->getMapSizeZ())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target out of map bounds.";
+		}
+		return false;
+	}
+	if (target.x == pos.x && target.y == pos.y)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target must differ from actor position on the horizontal plane.";
+		}
+		return false;
+	}
+
+	const int stepsEstimate = CompanionTuVisibilityCore::estimateDirectedFireFacingSteps(unit, target);
+	if (stepsEstimate > 0 && stepsEstimate > unit->getTimeUnits())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to turn.";
+		}
+		return false;
+	}
+	if (stepsEstimate > 0 && !checkReservedTU(unit, stepsEstimate, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to turn.";
+		}
+		return false;
+	}
+
+	const Position startPos = unit->getPosition();
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+
+	CompanionTurnFaceExecutionCore::ExecutionOutcome outcome = {};
+	if (!CompanionTurnFaceExecutionCore::executeTurnFace(this, unit, target, rejectReason, &outcome))
+	{
+		return false;
+	}
+
+	if (unit->getPosition() != startPos)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Turn caused unexpected movement.";
+		}
+		return false;
+	}
+
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = outcome.tuSpentTurning;
+	}
+	if (finalDirectionOut != 0)
+	{
+		*finalDirectionOut = outcome.finalDirection;
+	}
+
+	Map *map = getMap();
+	if (map != 0)
+	{
+		unit->setCache(0);
+		map->cacheUnit(unit);
+	}
+
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionStandUp(BattleUnit *unit, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!unit->isKneeled())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit is not kneeling.";
+		}
+		return false;
+	}
+	if (unit->getType() != "SOLDIER" || unit->isFloating())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit cannot stand.";
+		}
+		return false;
+	}
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	_parentState->updateSoldierInfo();
+	if (!kneel(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to stand.";
+		}
+		return false;
+	}
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionKneelDown(BattleUnit *unit, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (unit->isKneeled())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit is already kneeling.";
+		}
+		return false;
+	}
+	if (unit->getType() != "SOLDIER" || unit->isFloating())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit cannot kneel.";
+		}
+		return false;
+	}
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	_parentState->updateSoldierInfo();
+	if (!kneel(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to kneel.";
+		}
+		return false;
+	}
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionTurnFace(
+	BattleUnit *unit,
+	Position target,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	int *finalDirectionOut)
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (finalDirectionOut != 0)
+	{
+		*finalDirectionOut = -1;
+	}
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalAuthorityCore::isCompanionFriendlyRosterSoldierTarget(unit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor is not an authorized roster soldier.";
+		}
+		return false;
+	}
+	if (!companionMedikitActorAuthorized(unit, rejectReason))
+	{
+		return false;
+	}
+
+	const Position pos = unit->getPosition();
+	if (_save->getMapSizeX() <= 0 || _save->getMapSizeY() <= 0 || _save->getMapSizeZ() <= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle map is not initialized.";
+		}
+		return false;
+	}
+	if (target.x < 0 || target.y < 0 || target.z < 0 ||
+	    target.x >= _save->getMapSizeX() || target.y >= _save->getMapSizeY() || target.z >= _save->getMapSizeZ())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target out of map bounds.";
+		}
+		return false;
+	}
+	if (target.x == pos.x && target.y == pos.y)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target must differ from actor position on the horizontal plane.";
+		}
+		return false;
+	}
+
+	const int stepsEstimate = CompanionTuVisibilityCore::estimateDirectedFireFacingSteps(unit, target);
+	if (stepsEstimate > 0 && stepsEstimate > unit->getTimeUnits())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to turn.";
+		}
+		return false;
+	}
+	if (stepsEstimate > 0 && !checkReservedTU(unit, stepsEstimate, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to turn.";
+		}
+		return false;
+	}
+
+	const Position startPos = unit->getPosition();
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+
+	CompanionTurnFaceExecutionCore::ExecutionOutcome outcome = {};
+	if (!CompanionTurnFaceExecutionCore::executeTurnFace(this, unit, target, rejectReason, &outcome))
+	{
+		return false;
+	}
+
+	if (unit->getPosition() != startPos)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Turn caused unexpected movement.";
+		}
+		return false;
+	}
+
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = outcome.tuSpentTurning;
+	}
+	if (finalDirectionOut != 0)
+	{
+		*finalDirectionOut = outcome.finalDirection;
+	}
+
+	Map *map = getMap();
+	if (map != 0)
+	{
+		unit->setCache(0);
+		map->cacheUnit(unit);
+	}
+
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionHwpTurn(
+	BattleUnit *unit,
+	Position target,
+	bool turnPartIsTurret,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	int *finalDirectionOut,
+	int *finalTurretDirectionOut)
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (finalDirectionOut != 0)
+	{
+		*finalDirectionOut = -1;
+	}
+	if (finalTurretDirectionOut != 0)
+	{
+		*finalTurretDirectionOut = -1;
+	}
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (unit->getId() < BattleUnit::MAX_SOLDIER_ID || unit->getGeoscapeSoldier() != 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor is not a friendly HWP.";
+		}
+		return false;
+	}
+	if (_save->getMapSizeX() <= 0 || _save->getMapSizeY() <= 0 || _save->getMapSizeZ() <= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle map is not initialized.";
+		}
+		return false;
+	}
+	if (target.x < 0 || target.y < 0 || target.z < 0 ||
+	    target.x >= _save->getMapSizeX() || target.y >= _save->getMapSizeY() || target.z >= _save->getMapSizeZ())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target out of map bounds.";
+		}
+		return false;
+	}
+
+	const Position startPos = unit->getPosition();
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+
+	const CompanionHwpTurnExecutionCore::HwpTurnPart part = turnPartIsTurret
+		? CompanionHwpTurnExecutionCore::HwpTurnPart::Turret
+		: CompanionHwpTurnExecutionCore::HwpTurnPart::Body;
+	CompanionHwpTurnExecutionCore::ExecutionOutcome outcome = {};
+	if (!CompanionHwpTurnExecutionCore::executeHwpTurn(this, unit, target, part, rejectReason, &outcome))
+	{
+		return false;
+	}
+
+	if (unit->getPosition() != startPos)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Turn caused unexpected movement.";
+		}
+		return false;
+	}
+
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = outcome.tuSpentTurning;
+	}
+	if (finalDirectionOut != 0)
+	{
+		*finalDirectionOut = outcome.finalDirection;
+	}
+	if (finalTurretDirectionOut != 0)
+	{
+		*finalTurretDirectionOut = outcome.finalTurretDirection;
+	}
+
+	Map *map = getMap();
+	if (map != 0)
+	{
+		unit->setCache(0);
+		map->cacheUnit(unit);
+	}
+
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+static bool companionFirearmHasAmmo(BattleItem *weapon)
+{
+	if (weapon == 0 || weapon->getRules()->getBattleType() != BT_FIREARM)
+	{
+		return false;
+	}
+	if (!weapon->needsAmmo())
+	{
+		return true;
+	}
+	BattleItem *ammo = weapon->getAmmoItem();
+	return ammo != 0 && ammo->getAmmoQuantity() > 0;
+}
+
+static bool companionFirearmSupportsDirectedFire(BattleItem *weapon, BattleActionType actionType)
+{
+	if (weapon == 0)
+	{
+		return false;
+	}
+	RuleItem *rules = weapon->getRules();
+	if (rules->getBattleType() != BT_FIREARM)
+	{
+		return false;
+	}
+	if (rules->getWaypoints() != 0)
+	{
+		return false;
+	}
+	BattleItem *ammo = weapon->getAmmoItem();
+	if (ammo != 0 && ammo->getRules()->getWaypoints() != 0)
+	{
+		return false;
+	}
+	switch (actionType)
+	{
+	case BA_SNAPSHOT:
+		return rules->getAccuracySnap() != 0;
+	case BA_AUTOSHOT:
+		return rules->getAccuracyAuto() != 0;
+	case BA_AIMEDSHOT:
+		return rules->getAccuracyAimed() != 0;
+	default:
+		return false;
+	}
+}
+
+static const char *companionDirectedFireModeLabel(BattleActionType actionType)
+{
+	switch (actionType)
+	{
+	case BA_SNAPSHOT: return "snap shot";
+	case BA_AUTOSHOT: return "automatic fire";
+	case BA_AIMEDSHOT: return "aimed shot";
+	default: return "fire";
+	}
+}
+
+bool BattlescapeGame::preflightCompanionDirectedFire(
+	BattleUnit *unit,
+	Position target,
+	BattleItem *weapon,
+	BattleActionType actionType,
+	std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (weapon == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No weapon in hand.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (_save->getTile(target) == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target out of map bounds.";
+		}
+		return false;
+	}
+	if (!companionFirearmSupportsDirectedFire(weapon, actionType))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = std::string("Weapon does not support ") + companionDirectedFireModeLabel(actionType) + ".";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(weapon).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon is not usable.";
+		}
+		return false;
+	}
+	if (!companionFirearmHasAmmo(weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon has no ammunition.";
+		}
+		return false;
+	}
+	const int fireTu = unit->getActionTUs(actionType, weapon);
+	if (fireTu <= 0 || fireTu > unit->getTimeUnits() || !checkReservedTU(unit, fireTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = std::string("Not enough time units for ") + companionDirectedFireModeLabel(actionType) + ".";
+		}
+		return false;
+	}
+	if (getPanicHandled())
+	{
+		BattleAction probe = {};
+		probe.type = actionType;
+		probe.actor = unit;
+		probe.weapon = weapon;
+		probe.target = target;
+		probe.autoShotCounter = 0;
+		if (ProjectileFlyBState::companionPreflightVisibleUnitTargetBlocked(
+				probe, _save, this, unit->getPosition()))
+		{
+			if (rejectReason != 0)
+			{
+				*rejectReason = "No line of fire to visible target.";
+			}
+			return false;
+		}
+	}
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionDirectedFire(
+	BattleUnit *unit,
+	Position target,
+	BattleItem *weapon,
+	BattleActionType actionType,
+	std::string *rejectReason)
+{
+	if (!preflightCompanionDirectedFire(unit, target, weapon, actionType, rejectReason))
+	{
+		return false;
+	}
+
+	const int fireTu = unit->getActionTUs(actionType, weapon);
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+	}
+
+	_currentAction = BattleAction();
+	_currentAction.type = actionType;
+	_currentAction.actor = unit;
+	_currentAction.weapon = weapon;
+	_currentAction.target = target;
+	_currentAction.TU = fireTu;
+	_currentAction.targeting = true;
+	_currentAction.playerOrdered = true;
+	_currentAction.autoShotCounter = 0;
+	Map *map = getMap();
+	if (map != 0)
+	{
+		_currentAction.cameraPosition = map->getCamera()->getMapOffset();
+		map->setCursorType(CT_NONE);
+		if (_parentState != 0)
+		{
+			_parentState->getGame()->getCursor()->setVisible(false);
+		}
+	}
+
+	_states.push_back(new ProjectileFlyBState(this, _currentAction));
+	statePushFront(new UnitTurnBState(this, _currentAction));
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionSnapShot(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason)
+{
+	return tryExecuteCompanionDirectedFire(unit, target, weapon, BA_SNAPSHOT, rejectReason);
+}
+
+static bool companionItemIsThrowableGrenade(BattleItem *weapon)
+{
+	if (weapon == 0 || weapon->getRules()->isFixed())
+	{
+		return false;
+	}
+	const BattleType bt = weapon->getRules()->getBattleType();
+	return bt == BT_GRENADE || bt == BT_PROXIMITYGRENADE;
+}
+
+bool BattlescapeGame::tryExecuteCompanionPrime(BattleUnit *unit, BattleItem *weapon, int fuseTimer, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (weapon == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No grenade in hand.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	const BattleType bt = weapon->getRules()->getBattleType();
+	if (bt != BT_GRENADE && bt != BT_PROXIMITYGRENADE)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item in hand does not support priming.";
+		}
+		return false;
+	}
+	if (weapon->getFuseTimer() >= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Grenade is already primed.";
+		}
+		return false;
+	}
+	if (!CompanionCommandCore::isValidPrimeFuseTimerForBattleType(fuseTimer, bt))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Fuse timer selection is invalid for this grenade type.";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(weapon).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Grenade is not usable.";
+		}
+		return false;
+	}
+	const int primeTu = unit->getActionTUs(BA_PRIME, weapon);
+	if (primeTu <= 0 || !checkReservedTU(unit, primeTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to prime grenade.";
+		}
+		return false;
+	}
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	companionUpdateSoldierInfoIfUiPresent(true);
+	if (!unit->spendTimeUnits(primeTu))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to prime grenade.";
+		}
+		return false;
+	}
+	weapon->setFuseTimer(fuseTimer);
+	companionUpdateSoldierInfoIfUiPresent(false);
+	return true;
+}
+
+static bool companionWeaponIsHeldInLeftOrRightHand(BattleItem *weapon)
+{
+	if (weapon == 0 || weapon->getSlot() == 0)
+	{
+		return false;
+	}
+	if (weapon->getSlot()->getType() != INV_HAND)
+	{
+		return false;
+	}
+	const std::string &id = weapon->getSlot()->getId();
+	return id == "STR_LEFT_HAND" || id == "STR_RIGHT_HAND";
+}
+
+/**
+ * Replicates Inventory::moveItem for a unit without the full Inventory UI (companion UNLOAD path).
+ */
+static void companionInventoryMoveItemForUnit(BattleUnit *unit, BattleItem *item, RuleInventory *slot, int x, int y)
+{
+	if (item == 0 || unit == 0)
+	{
+		return;
+	}
+	// Make items vanish (eg. ammo in weapons) — same logic as Inventory::moveItem.
+	if (slot == 0)
+	{
+		if (item->getSlot()->getType() == INV_GROUND)
+		{
+			unit->getTile()->removeItem(item);
+		}
+		else
+		{
+			item->moveToOwner(0);
+		}
+	}
+	else
+	{
+		// Handle dropping from/to ground.
+		if (slot != item->getSlot())
+		{
+		if (slot->getType() == INV_GROUND)
+		{
+			item->moveToOwner(0);
+			Tile *unitTile = unit->getTile();
+			if (unitTile != 0)
+			{
+				unitTile->addItem(item, item->getSlot());
+			}
+			if (item->getUnit() && item->getUnit()->getStatus() == STATUS_UNCONSCIOUS)
+			{
+				item->getUnit()->setPosition(unit->getPosition());
+			}
+		}
+		else if (item->getSlot() == 0 || item->getSlot()->getType() == INV_GROUND)
+		{
+			item->moveToOwner(unit);
+			Tile *unitTile = unit->getTile();
+			if (unitTile != 0)
+			{
+				unitTile->removeItem(item);
+			}
+			item->setTurnFlag(false);
+				if (item->getUnit() && item->getUnit()->getStatus() == STATUS_UNCONSCIOUS)
+				{
+					item->getUnit()->setPosition(Position(-1, -1, -1));
+				}
+			}
+		}
+		item->setSlot(slot);
+		item->setSlotX(x);
+		item->setSlotY(y);
+	}
+}
+
+static bool companionUnloadOtherHandIsClear(BattleUnit *unit, BattleItem *weapon)
+{
+	if (unit == 0 || weapon == 0 || weapon->getSlot() == 0)
+	{
+		return false;
+	}
+	const std::string &sid = weapon->getSlot()->getId();
+	if (sid == "STR_RIGHT_HAND")
+	{
+		return unit->getItem("STR_LEFT_HAND") == 0;
+	}
+	if (sid == "STR_LEFT_HAND")
+	{
+		return unit->getItem("STR_RIGHT_HAND") == 0;
+	}
+	return false;
+}
+
+bool BattlescapeGame::tryExecuteCompanionReload(BattleUnit *unit, BattleItem *weapon, BattleItem *ammo, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (weapon == 0 || ammo == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon or ammunition missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+
+	RuleItem *weaponRules = weapon->getRules();
+	RuleItem *ammoRules = ammo->getRules();
+	if (weaponRules == 0 || ammoRules == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid item rules.";
+		}
+		return false;
+	}
+
+	if (weaponRules->getBattleType() != BT_FIREARM)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not a firearm.";
+		}
+		return false;
+	}
+	if (!weapon->needsAmmo())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon does not use insertable ammunition.";
+		}
+		return false;
+	}
+	// Vanilla magazine weapons list compatibleAmmo on the firearm; clip capacity is on the BT_AMMO rule
+	// (weapon clipSize is often 0). Rely on needsAmmo + compatibleAmmo, not weapon clipSize.
+	if (weaponRules->getCompatibleAmmo()->empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon does not use insertable ammunition.";
+		}
+		return false;
+	}
+	if (!companionWeaponIsHeldInLeftOrRightHand(weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon must be in STR_LEFT_HAND or STR_RIGHT_HAND.";
+		}
+		return false;
+	}
+	if (weapon->getOwner() != unit || ammo->getOwner() != unit)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon and ammunition must belong to the actor.";
+		}
+		return false;
+	}
+	if (ammo->getSlot() == 0 || ammo->getSlot()->getType() == INV_GROUND)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Cannot reload from ground ammunition.";
+		}
+		return false;
+	}
+	if (ammoRules->getBattleType() != BT_AMMO)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Selected item is not ammunition.";
+		}
+		return false;
+	}
+	if (weapon->getAmmoItem() != 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon already contains a magazine.";
+		}
+		return false;
+	}
+
+	bool compatible = false;
+	for (std::vector<std::string>::const_iterator c = weaponRules->getCompatibleAmmo()->begin();
+	     c != weaponRules->getCompatibleAmmo()->end(); ++c)
+	{
+		if (*c == ammoRules->getType())
+		{
+			compatible = true;
+			break;
+		}
+	}
+	if (!compatible)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ammunition type is not compatible with this weapon.";
+		}
+		return false;
+	}
+
+	SavedGame *campaign = companionCampaignSaveForValidation();
+	if (campaign == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Campaign save unavailable for research validation.";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(weapon).empty() || !_save->getItemUsable(ammo).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon or ammunition is not usable in current battlescape conditions.";
+		}
+		return false;
+	}
+	if (!campaign->isResearched(weaponRules->getRequirements()) ||
+	    !campaign->isResearched(ammoRules->getRequirements()))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon or ammunition is not researched for use.";
+		}
+		return false;
+	}
+
+	const int reloadTu = 15;
+	if (reloadTu <= 0 || !checkReservedTU(unit, reloadTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to reload (15 TU).";
+		}
+		return false;
+	}
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	companionUpdateSoldierInfoIfUiPresent(true);
+
+	const int tuBefore = unit->getTimeUnits();
+	if (!unit->spendTimeUnits(reloadTu))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to reload (15 TU).";
+		}
+		return false;
+	}
+
+	const int setCode = weapon->setAmmoItem(ammo);
+	if (setCode != 0)
+	{
+		unit->setTimeUnits(tuBefore);
+		if (rejectReason != 0)
+		{
+			*rejectReason = setCode == -1
+				? "Weapon already contains a magazine."
+				: "Ammunition could not be attached to weapon.";
+		}
+		return false;
+	}
+
+	ammo->moveToOwner(0);
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		_parentState->getGame()->getMod()->getSoundByDepth(_save->getDepth(), Mod::ITEM_RELOAD)->play(
+			-1, getMap()->getSoundAngle(unit->getPosition()));
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionUnload(BattleUnit *unit, BattleItem *weapon, int expectedLoadedAmmoBattleItemId, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (weapon == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+
+	RuleItem *weaponRules = weapon->getRules();
+	if (weaponRules == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid item rules.";
+		}
+		return false;
+	}
+
+	if (weaponRules->getBattleType() != BT_FIREARM)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not a firearm.";
+		}
+		return false;
+	}
+	if (!weapon->needsAmmo())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon does not use insertable ammunition.";
+		}
+		return false;
+	}
+	if (weaponRules->getCompatibleAmmo()->empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon does not use insertable ammunition.";
+		}
+		return false;
+	}
+	if (!companionWeaponIsHeldInLeftOrRightHand(weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon must be in STR_LEFT_HAND or STR_RIGHT_HAND.";
+		}
+		return false;
+	}
+	if (weapon->getOwner() != unit)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon must belong to the actor.";
+		}
+		return false;
+	}
+
+	BattleItem *ammo = weapon->getAmmoItem();
+	if (ammo == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon has no magazine inserted.";
+		}
+		return false;
+	}
+	if (ammo->getId() != expectedLoadedAmmoBattleItemId)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "loaded_ammo_battle_item_id does not match inserted magazine.";
+		}
+		return false;
+	}
+	RuleItem *ammoRules = ammo->getRules();
+	if (ammoRules == 0 || ammoRules->getBattleType() != BT_AMMO)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Inserted item is not ammunition.";
+		}
+		return false;
+	}
+
+	if (!companionUnloadOtherHandIsClear(unit, weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Other hand must be empty to unload (matches inventory unload rules).";
+		}
+		return false;
+	}
+
+	SavedGame *campaign = companionCampaignSaveForValidation();
+	if (campaign == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Campaign save unavailable for research validation.";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(weapon).empty() || !_save->getItemUsable(ammo).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon or ammunition is not usable in current battlescape conditions.";
+		}
+		return false;
+	}
+	if (!campaign->isResearched(weaponRules->getRequirements()) ||
+	    !campaign->isResearched(ammoRules->getRequirements()))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon or ammunition is not researched for use.";
+		}
+		return false;
+	}
+
+	Mod *mod = getMod();
+	if (mod == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mod unavailable.";
+		}
+		return false;
+	}
+	RuleInventory *leftHand = mod->getInventory("STR_LEFT_HAND", true);
+	RuleInventory *rightHand = mod->getInventory("STR_RIGHT_HAND", true);
+	if (leftHand == 0 || rightHand == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Hand inventory rules unavailable.";
+		}
+		return false;
+	}
+
+	const int unloadTu = 8;
+	if (unloadTu <= 0 || !checkReservedTU(unit, unloadTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to unload (8 TU).";
+		}
+		return false;
+	}
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	companionUpdateSoldierInfoIfUiPresent(true);
+
+	const int tuBefore = unit->getTimeUnits();
+	if (!unit->spendTimeUnits(unloadTu))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to unload (8 TU).";
+		}
+		return false;
+	}
+
+	companionInventoryMoveItemForUnit(unit, ammo, leftHand, 0, 0);
+	ammo->moveToOwner(unit);
+	companionInventoryMoveItemForUnit(unit, weapon, rightHand, 0, 0);
+	weapon->moveToOwner(unit);
+	const int clearCode = weapon->setAmmoItem(0);
+	if (clearCode != 0)
+	{
+		unit->setTimeUnits(tuBefore);
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Could not detach magazine from weapon.";
+		}
+		return false;
+	}
+
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		_parentState->getGame()->getMod()->getSoundByDepth(_save->getDepth(), Mod::ITEM_DROP)->play(
+			-1, getMap()->getSoundAngle(unit->getPosition()));
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionInventoryMove(
+	BattleUnit *unit,
+	BattleItem *item,
+	RuleInventory *destSlot,
+	int destX,
+	int destY,
+	std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (item == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item missing.";
+		}
+		return false;
+	}
+	if (destSlot == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Destination section missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+
+	RuleItem *rules = item->getRules();
+	if (rules == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid item rules.";
+		}
+		return false;
+	}
+	if (rules->isFixed())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Fixed equipment cannot be moved.";
+		}
+		return false;
+	}
+
+	if (item->isAmmo() && item->getSlot() == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Nested ammunition cannot be moved (unload first).";
+		}
+		return false;
+	}
+
+	if (item->getOwner() != unit)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item does not belong to the actor.";
+		}
+		return false;
+	}
+
+	RuleInventory *srcSlot = item->getSlot();
+	if (srcSlot == 0 || srcSlot->getType() == INV_GROUND)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item must be carried in inventory, not on ground.";
+		}
+		return false;
+	}
+
+	if (destSlot->getType() == INV_GROUND)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ground moves are not supported.";
+		}
+		return false;
+	}
+
+	if (item->getFuseTimer() >= 0 &&
+	    (rules->getBattleType() == BT_GRENADE || rules->getBattleType() == BT_PROXIMITYGRENADE))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Primed explosives cannot be moved via inventory.";
+		}
+		return false;
+	}
+
+	Mod *mod = 0;
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		mod = _parentState->getGame()->getMod();
+	}
+	else if (_save != 0)
+	{
+		BattlescapeState *bs = _save->getBattleState();
+		if (bs != 0 && bs->getGame() != 0)
+		{
+			mod = bs->getGame()->getMod();
+		}
+		else if (_save->getTestMod() != 0)
+		{
+			mod = _save->getTestMod();
+		}
+	}
+	if (mod == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mod unavailable.";
+		}
+		return false;
+	}
+
+	const std::map<std::string, int> &srcCosts = srcSlot->getTransferCosts();
+	std::map<std::string, int>::const_iterator costIt = srcCosts.find(destSlot->getId());
+	if (costIt == srcCosts.end())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No TU cost defined between these sections in the active ruleset.";
+		}
+		return false;
+	}
+	const int moveTu = costIt->second;
+	if (moveTu < 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid transfer TU cost.";
+		}
+		return false;
+	}
+
+	if (!destSlot->fitItemInSlot(rules, destX, destY))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item does not fit at destination coordinates.";
+		}
+		return false;
+	}
+	if (companionInventoryOverlapItems(unit, item, destSlot, destX, destY))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Destination overlaps another item.";
+		}
+		return false;
+	}
+
+	if (moveTu > 0 && !checkReservedTU(unit, moveTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for inventory move.";
+		}
+		return false;
+	}
+
+	if (_parentState != 0)
+	{
+		cancelCurrentAction();
+	}
+	_save->setSelectedUnit(unit);
+	companionUpdateSoldierInfoIfUiPresent(true);
+
+	const int tuBefore = unit->getTimeUnits();
+	if (moveTu > 0 && !unit->spendTimeUnits(moveTu))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for inventory move.";
+		}
+		return false;
+	}
+
+	companionInventoryMoveItemForUnit(unit, item, destSlot, destX, destY);
+	item->moveToOwner(unit);
+
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		_parentState->getGame()->getMod()->getSoundByDepth(_save->getDepth(), Mod::ITEM_DROP)->play(
+			-1, getMap()->getSoundAngle(unit->getPosition()));
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionPickup(
+	BattleUnit *unit,
+	BattleItem *item,
+	Position groundPosition,
+	RuleInventory *destSlot,
+	int destX,
+	int destY,
+	std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (item == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item missing.";
+		}
+		return false;
+	}
+	if (destSlot == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Destination section missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+
+	Tile *actorTile = unit->getTile();
+	if (actorTile == 0 || actorTile->isVoid())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor has no ground tile.";
+		}
+		return false;
+	}
+	if (groundPosition != unit->getPosition())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ground position does not match actor tile.";
+		}
+		return false;
+	}
+
+	RuleItem *rules = item->getRules();
+	if (rules == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid item rules.";
+		}
+		return false;
+	}
+	if (rules->isFixed())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Fixed equipment cannot be picked up.";
+		}
+		return false;
+	}
+
+	if (item->isAmmo() && item->getSlot() == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Nested ammunition cannot be picked up directly.";
+		}
+		return false;
+	}
+
+	RuleInventory *srcSlot = item->getSlot();
+	if (srcSlot == 0 || srcSlot->getType() != INV_GROUND)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not on the ground.";
+		}
+		return false;
+	}
+	if (item->getOwner() != 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ground item has unexpected owner.";
+		}
+		return false;
+	}
+	Tile *itemTile = item->getTile();
+	if (itemTile == 0 || itemTile != actorTile)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ground item is not on the actor tile.";
+		}
+		return false;
+	}
+	if (destSlot->getType() == INV_GROUND)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Destination must be a carried inventory section.";
+		}
+		return false;
+	}
+
+	Mod *mod = 0;
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		mod = _parentState->getGame()->getMod();
+	}
+	else if (_save != 0)
+	{
+		BattlescapeState *bs = _save->getBattleState();
+		if (bs != 0 && bs->getGame() != 0)
+		{
+			mod = bs->getGame()->getMod();
+		}
+		else if (_save->getTestMod() != 0)
+		{
+			mod = _save->getTestMod();
+		}
+	}
+	if (mod == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mod unavailable.";
+		}
+		return false;
+	}
+
+	RuleInventory *groundRule = mod->getInventory("STR_GROUND", true);
+	if (groundRule == 0 || srcSlot != groundRule)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ground slot mismatch.";
+		}
+		return false;
+	}
+
+	const std::map<std::string, int> &groundCosts = groundRule->getTransferCosts();
+	std::map<std::string, int>::const_iterator costIt = groundCosts.find(destSlot->getId());
+	if (costIt == groundCosts.end())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No TU cost defined from ground to destination in the active ruleset.";
+		}
+		return false;
+	}
+	const int moveTu = costIt->second;
+	if (moveTu < 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid transfer TU cost.";
+		}
+		return false;
+	}
+
+	if (!destSlot->fitItemInSlot(rules, destX, destY))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item does not fit at destination coordinates.";
+		}
+		return false;
+	}
+	if (companionInventoryOverlapItems(unit, item, destSlot, destX, destY))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Destination overlaps another item.";
+		}
+		return false;
+	}
+
+	if (moveTu > 0 && !checkReservedTU(unit, moveTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for ground pickup.";
+		}
+		return false;
+	}
+
+	if (_parentState != 0)
+	{
+		cancelCurrentAction();
+	}
+	_save->setSelectedUnit(unit);
+	companionUpdateSoldierInfoIfUiPresent(true);
+
+	const int tuBefore = unit->getTimeUnits();
+	if (moveTu > 0 && !unit->spendTimeUnits(moveTu))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for ground pickup.";
+		}
+		return false;
+	}
+
+	companionInventoryMoveItemForUnit(unit, item, destSlot, destX, destY);
+	item->moveToOwner(unit);
+
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		_parentState->getGame()->getMod()->getSoundByDepth(_save->getDepth(), Mod::ITEM_DROP)->play(
+			-1, getMap()->getSoundAngle(unit->getPosition()));
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionDrop(BattleUnit *unit, BattleItem *item, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (item == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+
+	RuleItem *rules = item->getRules();
+	if (rules == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid item rules.";
+		}
+		return false;
+	}
+	if (rules->isFixed())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Fixed equipment cannot be dropped.";
+		}
+		return false;
+	}
+
+	if (item->isAmmo() && item->getSlot() == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Nested ammunition cannot be dropped directly.";
+		}
+		return false;
+	}
+
+	if (item->getOwner() != unit)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item does not belong to the actor.";
+		}
+		return false;
+	}
+
+	RuleInventory *srcSlot = item->getSlot();
+	if (srcSlot == 0 || srcSlot->getType() == INV_GROUND)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item must be carried to drop to ground.";
+		}
+		return false;
+	}
+
+	Tile *actorTile = unit->getTile();
+	if (actorTile == 0 || actorTile->isVoid())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor has no ground tile.";
+		}
+		return false;
+	}
+
+	Mod *mod = 0;
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		mod = _parentState->getGame()->getMod();
+	}
+	else if (_save != 0)
+	{
+		BattlescapeState *bs = _save->getBattleState();
+		if (bs != 0 && bs->getGame() != 0)
+		{
+			mod = bs->getGame()->getMod();
+		}
+		else if (_save->getTestMod() != 0)
+		{
+			mod = _save->getTestMod();
+		}
+	}
+	if (mod == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mod unavailable.";
+		}
+		return false;
+	}
+
+	RuleInventory *groundRule = mod->getInventory("STR_GROUND", true);
+	if (groundRule == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Ground inventory rules unavailable.";
+		}
+		return false;
+	}
+
+	const std::map<std::string, int> &srcCosts = srcSlot->getTransferCosts();
+	std::map<std::string, int>::const_iterator dropCostIt = srcCosts.find(groundRule->getId());
+	if (dropCostIt == srcCosts.end())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No TU cost defined from this section to ground in the active ruleset.";
+		}
+		return false;
+	}
+	const int moveTu = dropCostIt->second;
+	if (moveTu < 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid transfer TU cost.";
+		}
+		return false;
+	}
+
+	int destX = 0;
+	int destY = 0;
+	if (!companionFindFirstGroundPlacement(unit, groundRule, item, &destX, &destY))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No room on ground for this item.";
+		}
+		return false;
+	}
+
+	if (moveTu > 0 && !checkReservedTU(unit, moveTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for ground drop.";
+		}
+		return false;
+	}
+
+	if (_parentState != 0)
+	{
+		cancelCurrentAction();
+	}
+	_save->setSelectedUnit(unit);
+	companionUpdateSoldierInfoIfUiPresent(true);
+
+	if (moveTu > 0 && !unit->spendTimeUnits(moveTu))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for ground drop.";
+		}
+		return false;
+	}
+
+	companionInventoryMoveItemForUnit(unit, item, groundRule, destX, destY);
+
+	if (_parentState != 0 && _parentState->getGame() != 0)
+	{
+		_parentState->getGame()->getMod()->getSoundByDepth(_save->getDepth(), Mod::ITEM_DROP)->play(
+			-1, getMap()->getSoundAngle(unit->getPosition()));
+	}
+	companionUpdateSoldierInfoIfUiPresent(false);
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionThrow(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (weapon == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No grenade in hand.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!companionItemIsThrowableGrenade(weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item in hand does not support throwing.";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(weapon).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Grenade is not usable.";
+		}
+		return false;
+	}
+	const int throwTu = unit->getActionTUs(BA_THROW, weapon);
+	if (throwTu <= 0 || !checkReservedTU(unit, throwTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units to throw grenade.";
+		}
+		return false;
+	}
+	if (target.x < 0 || target.y < 0 || target.z < 0 ||
+	    target.x >= _save->getMapSizeX() || target.y >= _save->getMapSizeY() || target.z >= _save->getMapSizeZ())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target out of map bounds.";
+		}
+		return false;
+	}
+	Tile *targetTile = _save->getTile(target);
+	if (targetTile == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid target.";
+		}
+		return false;
+	}
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	_parentState->updateSoldierInfo();
+
+	_currentAction = BattleAction();
+	_currentAction.type = BA_THROW;
+	_currentAction.actor = unit;
+	_currentAction.weapon = weapon;
+	_currentAction.target = target;
+	_currentAction.TU = throwTu;
+	_currentAction.targeting = true;
+	_currentAction.playerOrdered = true;
+	_currentAction.cameraPosition = getMap()->getCamera()->getMapOffset();
+
+	if (!ProjectileFlyBState::validThrowRange(&_currentAction, unit->getPosition(), targetTile))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target is outside throwing range.";
+		}
+		cancelCurrentAction();
+		return false;
+	}
+
+	getMap()->setCursorType(CT_NONE);
+	_parentState->getGame()->getCursor()->setVisible(false);
+	_states.push_back(new ProjectileFlyBState(this, _currentAction));
+	statePushFront(new UnitTurnBState(this, _currentAction));
+	return true;
+}
+
+static bool companionWeaponSupportsGuidedLaunch(BattleItem *weapon)
+{
+	if (weapon == 0 || weapon->getRules()->getBattleType() != BT_FIREARM)
+	{
+		return false;
+	}
+	RuleItem *rules = weapon->getRules();
+	if (rules->getWaypoints() != 0)
+	{
+		return true;
+	}
+	BattleItem *ammo = weapon->getAmmoItem();
+	return ammo != 0 && ammo->getRules()->getWaypoints() != 0;
+}
+
+static int companionGuidedLaunchWaypointLimit(BattleItem *weapon)
+{
+	if (weapon == 0)
+	{
+		return 0;
+	}
+	int maxWaypoints = weapon->getRules()->getWaypoints();
+	if (maxWaypoints == 0)
+	{
+		BattleItem *ammo = weapon->getAmmoItem();
+		if (ammo != 0)
+		{
+			maxWaypoints = ammo->getRules()->getWaypoints();
+		}
+	}
+	return maxWaypoints;
+}
+
+bool BattlescapeGame::tryExecuteCompanionLaunch(
+	BattleUnit *unit,
+	const std::vector<Position> &waypoints,
+	BattleItem *weapon,
+	std::string *rejectReason)
+{
+	if (unit == 0 || unit->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (weapon == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No weapon in hand.";
+		}
+		return false;
+	}
+	if (waypoints.empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No waypoints supplied.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!companionWeaponSupportsGuidedLaunch(weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon does not support guided launch.";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(weapon).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon is not usable.";
+		}
+		return false;
+	}
+	if (!companionFirearmHasAmmo(weapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Guided launcher has no ammunition loaded.";
+		}
+		return false;
+	}
+	const int maxWaypoints = companionGuidedLaunchWaypointLimit(weapon);
+	if (maxWaypoints != -1 && static_cast<int>(waypoints.size()) > maxWaypoints)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Waypoint count exceeds ruleset maximum.";
+		}
+		return false;
+	}
+	for (std::vector<Position>::const_iterator wp = waypoints.begin(); wp != waypoints.end(); ++wp)
+	{
+		if (wp->x < 0 || wp->y < 0 || wp->z < 0 ||
+		    wp->x >= _save->getMapSizeX() || wp->y >= _save->getMapSizeY() || wp->z >= _save->getMapSizeZ())
+		{
+			if (rejectReason != 0)
+			{
+				*rejectReason = "One or more waypoints are out of map bounds.";
+			}
+			return false;
+		}
+	}
+	const int launchTu = unit->getActionTUs(BA_LAUNCH, weapon);
+	if (launchTu <= 0 || !checkReservedTU(unit, launchTu, true))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for guided launch.";
+		}
+		return false;
+	}
+
+	cancelCurrentAction();
+	_save->setSelectedUnit(unit);
+	if (_parentState != 0)
+	{
+		_parentState->updateSoldierInfo();
+		_parentState->showLaunchButton(false);
+	}
+
+	_currentAction = BattleAction();
+	_currentAction.type = BA_LAUNCH;
+	_currentAction.actor = unit;
+	_currentAction.weapon = weapon;
+	_currentAction.waypoints.clear();
+	_currentAction.waypoints.insert(_currentAction.waypoints.end(), waypoints.begin(), waypoints.end());
+	_currentAction.TU = launchTu;
+	_currentAction.targeting = true;
+	_currentAction.playerOrdered = true;
+	_currentAction.target = waypoints.front();
+	if (_parentState != 0)
+	{
+		_currentAction.cameraPosition = getMap()->getCamera()->getMapOffset();
+		getMap()->getWaypoints()->clear();
+		_parentState->getGame()->getCursor()->setVisible(false);
+	}
+	getMap()->setCursorType(CT_NONE);
+	_states.push_back(new ProjectileFlyBState(this, _currentAction));
+	statePushFront(new UnitTurnBState(this, _currentAction));
+	return true;
+}
+
+static BattleUnit *companionFindUnitById(SavedBattleGame *save, int unitId)
+{
+	if (save == 0 || unitId <= 0)
+	{
+		return 0;
+	}
+	for (std::vector<BattleUnit *>::iterator i = save->getUnits()->begin(); i != save->getUnits()->end(); ++i)
+	{
+		if ((*i)->getId() == unitId)
+		{
+			return *i;
+		}
+	}
+	return 0;
+}
+
+bool BattlescapeGame::companionMedikitActorAuthorized(BattleUnit *actor, std::string *rejectReason) const
+{
+	if (actor == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	SavedGame *campaign = companionCampaignSaveForValidation();
+	const std::set<int> &tacticalAi = _save->getCompanionTacticalAiSoldierIds();
+	if (campaign == 0)
+	{
+		return true;
+	}
+	if (tacticalAi.find(actor->getId()) == tacticalAi.end())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor not authorized for companion medikit commands.";
+		}
+		return false;
+	}
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMedikitShared(
+	BattleUnit *actor,
+	BattleItem *medikit,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	CompanionMedikitExecMode mode,
+	int bodyPart,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *targetRevivedOut)
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (targetRevivedOut != 0)
+	{
+		*targetRevivedOut = false;
+	}
+	if (actor == 0 || actor->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (medikit == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Medikit missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!companionMedikitActorAuthorized(actor, rejectReason))
+	{
+		return false;
+	}
+	RuleItem *rules = medikit->getRules();
+	if (rules == 0 || rules->getBattleType() != BT_MEDIKIT)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not a medikit.";
+		}
+		return false;
+	}
+	if (medikit->getOwner() != actor)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Medikit does not belong to the actor.";
+		}
+		return false;
+	}
+	if (!companionWeaponIsHeldInLeftOrRightHand(medikit))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Medikit must be in STR_LEFT_HAND or STR_RIGHT_HAND.";
+		}
+		return false;
+	}
+	if (medikit->getSlot() == 0 || medikit->getSlot()->getId() != activeHandSlotId)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Medikit is not equipped in the specified hand.";
+		}
+		return false;
+	}
+	if (_save->getItemUsable(medikit).empty() == false)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Medikit is not usable in current battlescape conditions.";
+		}
+		return false;
+	}
+	BattleUnit *requestedTarget = companionFindUnitById(_save, targetUnitId);
+	if (requestedTarget == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target unit not found.";
+		}
+		return false;
+	}
+	if (!CompanionTacticalAuthorityCore::isCompanionFriendlyRosterSoldierTarget(requestedTarget))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target must be a friendly roster soldier.";
+		}
+		return false;
+	}
+	BattleUnit *nativeTarget = CompanionMedikitExecutionCore::resolveNativeMedikitTarget(_save, actor);
+	if (nativeTarget == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No legal medikit target for actor facing and position.";
+		}
+		return false;
+	}
+	if (nativeTarget->getId() != targetUnitId)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Requested target does not match native medikit target selection.";
+		}
+		return false;
+	}
+	if (mode == COMPANION_MEDIKIT_HEAL && (bodyPart < 0 || bodyPart > 5))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Invalid body part.";
+		}
+		return false;
+	}
+
+	const int applicationTu = actor->getActionTUs(BA_USE, medikit);
+	if (applicationTu <= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Medikit use TU unavailable.";
+		}
+		return false;
+	}
+
+	int chargeBefore = 0;
+	switch (mode)
+	{
+	case COMPANION_MEDIKIT_PAINKILLER:
+		chargeBefore = medikit->getPainKillerQuantity();
+		break;
+	case COMPANION_MEDIKIT_STIMULANT:
+		chargeBefore = medikit->getStimulantQuantity();
+		break;
+	case COMPANION_MEDIKIT_HEAL:
+		chargeBefore = medikit->getHealQuantity();
+		break;
+	default:
+		break;
+	}
+	if (chargeBefore <= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No medikit charges remaining for this application.";
+		}
+		return false;
+	}
+
+	const int tuBefore = actor->getTimeUnits();
+
+	CompanionMedikitExecutionCore::MedikitApplicationResult applyResult;
+	switch (mode)
+	{
+	case COMPANION_MEDIKIT_PAINKILLER:
+		applyResult = CompanionMedikitExecutionCore::applyPainKiller(actor, medikit, requestedTarget, applicationTu, tuSpentOut);
+		break;
+	case COMPANION_MEDIKIT_STIMULANT:
+		applyResult = CompanionMedikitExecutionCore::applyStimulant(
+			actor, medikit, requestedTarget, applicationTu, tuSpentOut, targetRevivedOut);
+		break;
+	case COMPANION_MEDIKIT_HEAL:
+		applyResult = CompanionMedikitExecutionCore::applyHeal(
+			actor, medikit, requestedTarget, bodyPart, applicationTu, tuSpentOut, targetRevivedOut);
+		break;
+	default:
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unknown medikit application mode.";
+		}
+		return false;
+	}
+
+	if (applyResult == CompanionMedikitExecutionCore::MEDIKIT_NO_CHARGE)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No medikit charges remaining for this application.";
+		}
+		if (actor->getTimeUnits() != tuBefore)
+		{
+			actor->setTimeUnits(tuBefore);
+		}
+		switch (mode)
+		{
+		case COMPANION_MEDIKIT_PAINKILLER:
+			medikit->setPainKillerQuantity(chargeBefore);
+			break;
+		case COMPANION_MEDIKIT_STIMULANT:
+			medikit->setStimulantQuantity(chargeBefore);
+			break;
+		case COMPANION_MEDIKIT_HEAL:
+			medikit->setHealQuantity(chargeBefore);
+			break;
+		default:
+			break;
+		}
+		return false;
+	}
+	if (applyResult == CompanionMedikitExecutionCore::MEDIKIT_INSUFFICIENT_TU)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Not enough time units for medikit application.";
+		}
+		if (actor->getTimeUnits() != tuBefore)
+		{
+			actor->setTimeUnits(tuBefore);
+		}
+		switch (mode)
+		{
+		case COMPANION_MEDIKIT_PAINKILLER:
+			medikit->setPainKillerQuantity(chargeBefore);
+			break;
+		case COMPANION_MEDIKIT_STIMULANT:
+			medikit->setStimulantQuantity(chargeBefore);
+			break;
+		case COMPANION_MEDIKIT_HEAL:
+			medikit->setHealQuantity(chargeBefore);
+			break;
+		default:
+			break;
+		}
+		return false;
+	}
+
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+		CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	}
+	return true;
+}
+
+static bool companionIsGenuineHostileTarget(const BattleUnit *unit)
+{
+	return unit != 0
+		&& unit->getOriginalFaction() == FACTION_HOSTILE
+		&& unit->getFaction() == FACTION_HOSTILE;
+}
+
+bool BattlescapeGame::tryExecuteCompanionPsiAmpAttack(
+	BattleUnit *actor,
+	BattleItem *psiAmp,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *psychicSucceededOut,
+	bool (*execute)(
+		BattlescapeGame *game,
+		BattleUnit *actor,
+		BattleItem *psiAmp,
+		BattleUnit *target,
+		std::string *rejectReason,
+		int *tuSpentOut,
+		bool *psychicSucceededOut))
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (psychicSucceededOut != 0)
+	{
+		*psychicSucceededOut = false;
+	}
+	if (actor == 0 || actor->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (psiAmp == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Psi-Amp missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!companionMedikitActorAuthorized(actor, rejectReason))
+	{
+		return false;
+	}
+	RuleItem *rules = psiAmp->getRules();
+	if (rules == 0 || rules->getBattleType() != BT_PSIAMP)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not a Psi-Amp.";
+		}
+		return false;
+	}
+	if (psiAmp->getOwner() != actor)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Psi-Amp does not belong to the actor.";
+		}
+		return false;
+	}
+	if (!companionWeaponIsHeldInLeftOrRightHand(psiAmp))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Psi-Amp must be in STR_LEFT_HAND or STR_RIGHT_HAND.";
+		}
+		return false;
+	}
+	if (psiAmp->getSlot() == 0 || psiAmp->getSlot()->getId() != activeHandSlotId)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Psi-Amp is not equipped in the specified hand.";
+		}
+		return false;
+	}
+	if (actor->getBaseStats()->psiSkill <= 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Actor has no psionic skill.";
+		}
+		return false;
+	}
+	BattleUnit *target = companionFindUnitById(_save, targetUnitId);
+	if (target == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target unit not found.";
+		}
+		return false;
+	}
+	if (!companionIsGenuineHostileTarget(target))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target must be a genuine hostile unit.";
+		}
+		return false;
+	}
+
+	return execute(this, actor, psiAmp, target, rejectReason, tuSpentOut, psychicSucceededOut);
+}
+
+bool BattlescapeGame::tryExecuteCompanionPsiPanic(
+	BattleUnit *actor,
+	BattleItem *psiAmp,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *psychicSucceededOut)
+{
+	if (!tryExecuteCompanionPsiAmpAttack(
+		actor, psiAmp, activeHandSlotId, targetUnitId, rejectReason, tuSpentOut, psychicSucceededOut,
+		CompanionPsiExecutionCore::executePanic))
+	{
+		return false;
+	}
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionPsiMindControl(
+	BattleUnit *actor,
+	BattleItem *psiAmp,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *psychicSucceededOut)
+{
+	if (!tryExecuteCompanionPsiAmpAttack(
+		actor, psiAmp, activeHandSlotId, targetUnitId, rejectReason, tuSpentOut, psychicSucceededOut,
+		CompanionPsiExecutionCore::executeMindControl))
+	{
+		return false;
+	}
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMindProbeUse(
+	BattleUnit *actor,
+	BattleItem *mindProbe,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut)
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (actor == 0 || actor->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (mindProbe == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mind Probe missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!companionMedikitActorAuthorized(actor, rejectReason))
+	{
+		return false;
+	}
+	RuleItem *rules = mindProbe->getRules();
+	if (rules == 0 || rules->getBattleType() != BT_MINDPROBE)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not a Mind Probe.";
+		}
+		return false;
+	}
+	if (mindProbe->getOwner() != actor)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mind Probe does not belong to the actor.";
+		}
+		return false;
+	}
+	if (!companionWeaponIsHeldInLeftOrRightHand(mindProbe))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mind Probe must be in STR_LEFT_HAND or STR_RIGHT_HAND.";
+		}
+		return false;
+	}
+	if (mindProbe->getSlot() == 0 || mindProbe->getSlot()->getId() != activeHandSlotId)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Mind Probe is not equipped in the specified hand.";
+		}
+		return false;
+	}
+	BattleUnit *target = companionFindUnitById(_save, targetUnitId);
+	if (target == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target unit not found.";
+		}
+		return false;
+	}
+	if (!companionIsGenuineHostileTarget(target))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target must be a genuine hostile unit.";
+		}
+		return false;
+	}
+	const CompanionMindProbeExecutionCore::MindProbeUseResult result =
+		CompanionMindProbeExecutionCore::applyMindProbeUse(
+			this,
+			_save,
+			_save->getGeoscapeSave(),
+			actor,
+			mindProbe,
+			target,
+			tuSpentOut,
+			rejectReason);
+	if (result != CompanionMindProbeExecutionCore::MIND_PROBE_APPLIED)
+	{
+		return false;
+	}
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+static BattleItem *companionFindBattleItemById(BattleUnit *actor, int battleItemId)
+{
+	if (actor == 0 || battleItemId <= 0)
+	{
+		return 0;
+	}
+	BattleItem *rightHand = actor->getItem("STR_RIGHT_HAND");
+	if (rightHand != 0 && rightHand->getId() == battleItemId)
+	{
+		return rightHand;
+	}
+	BattleItem *leftHand = actor->getItem("STR_LEFT_HAND");
+	if (leftHand != 0 && leftHand->getId() == battleItemId)
+	{
+		return leftHand;
+	}
+	std::vector<BattleItem*> *inventory = actor->getInventory();
+	if (inventory != 0)
+	{
+		for (std::vector<BattleItem*>::iterator i = inventory->begin(); i != inventory->end(); ++i)
+		{
+			if (*i != 0 && (*i)->getId() == battleItemId)
+			{
+				return *i;
+			}
+		}
+	}
+	return 0;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMeleeAttack(
+	BattleUnit *actor,
+	BattleItem *meleeWeapon,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *meleeHitOut,
+	bool *targetUnconsciousOut,
+	bool *targetKilledOut)
+{
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = 0;
+	}
+	if (meleeHitOut != 0)
+	{
+		*meleeHitOut = false;
+	}
+	if (targetUnconsciousOut != 0)
+	{
+		*targetUnconsciousOut = false;
+	}
+	if (targetKilledOut != 0)
+	{
+		*targetKilledOut = false;
+	}
+	if (!CompanionSoldierOwnershipCore::isCompanionMeleeExecutionEnabledFromEnvironment())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Companion melee strike execution is disabled on this runtime.";
+		}
+		return false;
+	}
+	if (actor == 0 || actor->isOut())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Unit unavailable.";
+		}
+		return false;
+	}
+	if (meleeWeapon == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Melee weapon missing.";
+		}
+		return false;
+	}
+	if (isBusy())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Battle is busy.";
+		}
+		return false;
+	}
+	if (!companionMedikitActorAuthorized(actor, rejectReason))
+	{
+		return false;
+	}
+	RuleItem *rules = meleeWeapon->getRules();
+	if (rules == 0 || rules->getBattleType() != BT_MELEE)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Item is not a melee weapon.";
+		}
+		return false;
+	}
+	if (meleeWeapon->getOwner() != actor)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Melee weapon does not belong to the actor.";
+		}
+		return false;
+	}
+	if (!companionWeaponIsHeldInLeftOrRightHand(meleeWeapon))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Melee weapon must be in STR_LEFT_HAND or STR_RIGHT_HAND.";
+		}
+		return false;
+	}
+	if (meleeWeapon->getSlot() == 0 || meleeWeapon->getSlot()->getId() != activeHandSlotId)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Melee weapon is not equipped in the specified hand.";
+		}
+		return false;
+	}
+	BattleItem *nativeMelee = actor->getMeleeWeapon();
+	if (nativeMelee == 0 || nativeMelee->getId() != meleeWeapon->getId())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Weapon does not match native melee weapon selection.";
+		}
+		return false;
+	}
+	if (!_save->getItemUsable(meleeWeapon).empty())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Melee weapon is not usable in current battlescape conditions.";
+		}
+		return false;
+	}
+	BattleUnit *target = companionFindUnitById(_save, targetUnitId);
+	if (target == 0)
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target unit not found.";
+		}
+		return false;
+	}
+	if (!companionIsGenuineHostileTarget(target))
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target must be a genuine hostile unit.";
+		}
+		return false;
+	}
+	if (!target->getVisible())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "Target is not visible.";
+		}
+		return false;
+	}
+	std::vector<BattleUnit *> *visible = actor->getVisibleUnits();
+	if (visible == 0 ||
+	    std::find(visible->begin(), visible->end(), target) == visible->end())
+	{
+		if (rejectReason != 0)
+		{
+			*rejectReason = "No line of sight.";
+		}
+		return false;
+	}
+
+	if (_parentState != 0 && getMap() != 0)
+	{
+		Position meleeDest;
+		const int faceDir = actor->directionTo(target->getPosition());
+		if (!getTileEngine()->validMeleeRange(actor->getPosition(), faceDir, actor, target, &meleeDest))
+		{
+			if (rejectReason != 0)
+			{
+				*rejectReason = "Target is not in melee range.";
+			}
+			return false;
+		}
+		const int meleeTu = actor->getActionTUs(BA_HIT, meleeWeapon);
+		const int turnTu = CompanionMeleeExecutionCore::estimateMeleeTurnSteps(actor, target);
+		if (actor->getTimeUnits() < meleeTu + turnTu ||
+		    !checkReservedTU(actor, meleeTu + turnTu, true))
+		{
+			if (rejectReason != 0)
+			{
+				*rejectReason = "Not enough time units for melee.";
+			}
+			return false;
+		}
+
+		cancelCurrentAction();
+		_save->setSelectedUnit(actor);
+		_parentState->updateSoldierInfo();
+
+		_currentAction = BattleAction();
+		_currentAction.type = BA_HIT;
+		_currentAction.actor = actor;
+		_currentAction.weapon = meleeWeapon;
+		_currentAction.target = target->getPosition();
+		_currentAction.TU = meleeTu;
+		_currentAction.targeting = true;
+		_currentAction.playerOrdered = true;
+		_currentAction.companionRelayMelee = true;
+		_currentAction.companionRelayMeleeTargetUnitId = targetUnitId;
+		_currentAction.companionHeadlessMelee = false;
+
+		getMap()->setCursorType(CT_NONE);
+		_parentState->getGame()->getCursor()->setVisible(false);
+		_states.push_back(new MeleeAttackBState(this, _currentAction));
+		statePushFront(new UnitTurnBState(this, _currentAction));
+		return true;
+	}
+
+	CompanionMeleeExecutionCore::ExecutionOutcome outcome = {};
+	if (!CompanionMeleeExecutionCore::executeMelee(
+		this, actor, meleeWeapon, target, rejectReason, &outcome))
+	{
+		return false;
+	}
+	if (tuSpentOut != 0)
+	{
+		*tuSpentOut = outcome.tuSpentMelee + outcome.tuSpentTurning;
+	}
+	if (meleeHitOut != 0)
+	{
+		*meleeHitOut = outcome.meleeHit;
+	}
+	if (targetUnconsciousOut != 0)
+	{
+		*targetUnconsciousOut = outcome.targetUnconscious;
+	}
+	if (targetKilledOut != 0)
+	{
+		*targetKilledOut = outcome.targetKilled;
+	}
+	if (_parentState != 0)
+	{
+		companionUpdateSoldierInfoIfUiPresent(false);
+	}
+	CompanionRelayPublicationFreshnessCore::notePlayerTacticalMutationIfSnapshotConfigured();
+	return true;
+}
+
+bool BattlescapeGame::tryExecuteCompanionMedikitPainKiller(
+	BattleUnit *actor,
+	BattleItem *medikit,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut)
+{
+	return tryExecuteCompanionMedikitShared(
+		actor, medikit, activeHandSlotId, targetUnitId, COMPANION_MEDIKIT_PAINKILLER, -1, rejectReason, tuSpentOut, 0);
+}
+
+bool BattlescapeGame::tryExecuteCompanionMedikitStimulant(
+	BattleUnit *actor,
+	BattleItem *medikit,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *targetRevivedOut)
+{
+	return tryExecuteCompanionMedikitShared(
+		actor, medikit, activeHandSlotId, targetUnitId, COMPANION_MEDIKIT_STIMULANT, -1, rejectReason, tuSpentOut, targetRevivedOut);
+}
+
+bool BattlescapeGame::tryExecuteCompanionMedikitHeal(
+	BattleUnit *actor,
+	BattleItem *medikit,
+	const std::string &activeHandSlotId,
+	int targetUnitId,
+	int bodyPart,
+	std::string *rejectReason,
+	int *tuSpentOut,
+	bool *targetRevivedOut)
+{
+	return tryExecuteCompanionMedikitShared(
+		actor, medikit, activeHandSlotId, targetUnitId, COMPANION_MEDIKIT_HEAL, bodyPart, rejectReason, tuSpentOut, targetRevivedOut);
+}
+
+bool BattlescapeGame::humanPlayerOrderPermitted(BattleUnit *unit) const
+{
+	if (unit == 0)
+	{
+		return true;
+	}
+	SavedGame *campaign = companionCampaignSaveForValidation();
+	std::string controlJson;
+	CompanionTacticalAuthorityCore::tryReadRelayControlJsonFromSnapshotEnvironment(&controlJson);
+	return CompanionTacticalAuthorityCore::humanPlayerOrderPermitted(campaign, _save, unit, controlJson);
+}
+
+bool BattlescapeGame::warnIfHumanPlayerOrderDenied(BattleUnit *unit) const
+{
+	if (humanPlayerOrderPermitted(unit))
+	{
+		return false;
+	}
+	_parentState->warning("STR_COMPANION_MOVEMENT_DENIED");
+	return true;
+}
+
+void BattlescapeGame::tickCompanionCommand(bool battleInitialized)
+{
+	SavedGame *campaign = companionCampaignSaveForValidation();
+	CompanionCommandRuntime::tick(this, _save, campaign, battleInitialized);
 }
 
 }

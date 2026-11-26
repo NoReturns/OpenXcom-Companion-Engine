@@ -1,4 +1,9 @@
 /*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification dates: 2026-11-08 through 2026-11-12.
+ */
+/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -17,6 +22,7 @@
  * along with OpenXcom.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "../Engine/CompanionPerceptionLog.h"
 #include "ExplosionBState.h"
 #include "BattlescapeState.h"
 #include "Explosion.h"
@@ -134,6 +140,28 @@ void ExplosionBState::init()
 			else
 				_parent->getMod()->getSoundByDepth(_parent->getDepth(), Mod::LARGE_EXPLOSION)->play();
 
+			if (t != 0)
+			{
+				const bool unitDeathDetonationEngineContext =
+					!_cosmetic
+					&& _item == 0
+					&& _tile == 0
+					&& _unit != 0
+					&& (_unit->getSpecialAbility() == SPECAB_EXPLODEONDEATH
+						|| _unit->getSpecialAbility() == SPECAB_BURN_AND_EXPLODE);
+				CompanionPerceptionLog::ExplosionPerceptionEngineContext perceptionContext = {};
+				if (unitDeathDetonationEngineContext)
+				{
+					perceptionContext.unitDeathDetonationEngineContext = true;
+					perceptionContext.sourceUnitForVisibility = _unit;
+				}
+				_parent->getSave()->getCompanionPerceptionLog().tryRecordExplosionObservedOrHeard(
+					_parent->getSave(),
+					t->getPosition(),
+					true,
+					unitDeathDetonationEngineContext ? &perceptionContext : 0);
+			}
+
 			_parent->getMap()->getCamera()->centerOnPosition(t->getPosition(), false);
 		}
 		else
@@ -169,6 +197,17 @@ void ExplosionBState::init()
 		{
 			// bullet hit sound
 			_parent->getMod()->getSoundByDepth(_parent->getDepth(), sound)->play(-1, _parent->getMap()->getSoundAngle(_center / Position(16,16,24)));
+		}
+		if (!_cosmetic && t != 0)
+		{
+			const bool companionRecordsFirearmTileImpact = _item != 0
+				&& _item->getRules()->getBattleType() == BT_FIREARM
+				&& _item->getRules()->getExplosionRadius() == 0;
+			if (!companionRecordsFirearmTileImpact)
+			{
+				_parent->getSave()->getCompanionPerceptionLog().tryRecordImpactObserved(
+					_parent->getSave(), t->getPosition(), sound != -1);
+			}
 		}
 	}
 }

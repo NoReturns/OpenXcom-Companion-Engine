@@ -1,3 +1,6 @@
+# MODIFICATION NOTICE (GPLv3 section 5(a))
+# Open X-Com Companion modified this OpenXcom language resource.
+# Committed modification dates: 2026-11-04, 2026-11-08, 2026-11-23.
 en-GB:
   STR_OPENXCOM: "OpenXcom"
   STR_NEW_GAME: "New Game"
@@ -426,3 +429,21 @@ en-GB:
   STR_USER_FOLDER_DESC: "The log file ('openxcom.log') is stored here. All custom mods belong here too (in the 'mods' sub-folder)."
   STR_SAVE_FOLDER_DESC: "Your saved games are located here. Also, the mission generator settings ('battle.cfg') can be found here."
   STR_CONFIG_FOLDER_DESC: "This is where OpenXcom settings ('options.cfg') are stored. Normally the same as the User Folder."
+  STR_COMPANION_CONTROL_HUMAN: "PLAYER"
+  STR_COMPANION_CONTROL_ASTER: "AI"
+  STR_COMPANION_ASSIGN_TO_ASTER: "ASSIGN TO AI"
+  STR_COMPANION_SQUAD_ASSIGN_ASTER: "TO AI"
+  STR_COMPANION_SQUAD_RECLAIM: "TO PLAYER"
+  STR_COMPANION_RECLAIM_CONTROL: "TO PLAYER"
+  STR_COMPANION_ASSIGNMENT_NOT_SAVED: "UNSAVED"
+  STR_COMPANION_MOVEMENT_DENIED: "This soldier is AI-controlled."
+  STR_COMPANION_SQUAD_PANEL_BTN: "SQUAD"
+  STR_COMPANION_SQUAD_OWNERSHIP: "Companion squad ownership"
+  STR_COMPANION_SQUAD_HEADER: "Name      ID Owner   Status"
+  STR_COMPANION_STATUS_MIND_CONTROLLED: "MIND CONTROL"
+  STR_COMPANION_STATUS_DEAD: "KIA"
+  STR_COMPANION_STATUS_UNCONSCIOUS: "UNCONSCIOUS"
+  STR_COMPANION_STATUS_BERSERK: "BERSERK"
+  STR_COMPANION_STATUS_NOT_COMMANDABLE: "Not commandable"
+  STR_COMPANION_HANDOFF_BLOCKED: "Wait until this soldier finishes the current action."
+  STR_COMPANION_PUBLISH_FAILED: "Could not save ownership to companion relay file."

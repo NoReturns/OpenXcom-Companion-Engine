@@ -1,3 +1,8 @@
+/*
+ * MODIFICATION NOTICE (GPLv3 section 5(a))
+ * Open X-Com Companion modified this OpenXcom source file.
+ * Recorded Companion modification date: 2026-11-04.
+ */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -43,6 +48,8 @@ class MedikitState : public State
 	BattleAction *_action;
 	int _tu;
 	bool _revivedTarget;
+	/// Returns true when companion policy blocks medikit use (F4C).
+	bool _warnIfMedikitMutationDenied();
 	/// Handler for the end button.
 	void onEndClick(Action *action);
 	/// Handler for the heal button.
