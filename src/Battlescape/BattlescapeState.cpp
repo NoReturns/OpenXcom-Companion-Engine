@@ -1,10 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-03 through 2026-11-22.
- * An additional uncommitted change has no established Git date.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.

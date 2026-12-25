@@ -64,7 +64,8 @@ bool shouldRunCompanionCommandTickDuringThink(
 	bool unitsFalling,
 	bool battleStatesEmpty,
 	bool battleBusy,
-	bool moveInFlight);
+	bool moveInFlight,
+	bool rosterDirectedFireInFlight);
 
 /** Battlescape popState can re-enter CompanionCommandRuntime::tick during command start. */
 bool shouldDeferInFlightCommandCompletionWhileReentrant(int commandTickDepth);

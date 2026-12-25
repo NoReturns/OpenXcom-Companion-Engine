@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-02 through 2026-11-21.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -858,6 +853,11 @@ int SavedBattleGame::getTurn() const
  */
 void SavedBattleGame::endTurn()
 {
+	endTurn(*_battleState->getBattleGame());
+}
+
+void SavedBattleGame::endTurn(BattlescapeGame &battleGame)
+{
 	if (_side == FACTION_PLAYER)
 	{
 		_companionMcHostileRepublishPending = !_companionTacticalAiMcHostileIds.empty();
@@ -899,7 +899,7 @@ void SavedBattleGame::endTurn()
 	}
 	int liveSoldiers, liveAliens;
 
-	_battleState->getBattleGame()->tallyUnits(liveAliens, liveSoldiers);
+	battleGame.tallyUnits(liveAliens, liveSoldiers);
 
 	if ((_turn > _cheatTurn / 2 && liveAliens <= 2) || _turn > _cheatTurn)
 	{

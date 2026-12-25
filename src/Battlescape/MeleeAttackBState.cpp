@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-12 through 2026-11-18.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -66,6 +61,15 @@ void MeleeAttackBState::init()
 {
 	if (_initialized) return;
 	_initialized = true;
+
+	// The strike commits below: ammunition is spent and the swing starts. A roster order denied before
+	// this point strikes nothing; popState still owns cleanup, and facing was charged step by step.
+	if (CompanionCommandRuntime::shouldStopRosterFire(_parent->getSave(), _action.companionFireGeneration))
+	{
+		_action.TU = 0;
+		_parent->popState();
+		return;
+	}
 
 	_weapon = _action.weapon;
 	if (!_weapon) // can't shoot without weapon
@@ -261,7 +265,7 @@ void MeleeAttackBState::resolveHit()
 	const bool rolledHit = RNG::percent(_unit->getFiringAccuracy(BA_HIT, _weapon));
 	if (_action.companionRelayMelee && _unit != 0)
 	{
-		CompanionCommandRuntime::noteMeleeAttackResolved(_unit->getId(), _target, rolledHit);
+		CompanionCommandRuntime::noteMeleeAttackResolved(_unit->getId(), _action.companionFireGeneration, rolledHit);
 	}
 	if (rolledHit)
 	{

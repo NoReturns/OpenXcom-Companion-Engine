@@ -112,6 +112,71 @@ RelayControlHit relayControlHitTarget(int absX, int absY,
 	int retrieveX, int retrieveY, int retrieveW, int retrieveH, bool retrieveVisible);
 bool reconcilePendingOnDemandRelay(long long wallNowMs);
 
+/*
+ * Worker/engine heartbeat timing contract (RETRIEVE-FIX-02).
+ * Shared with companion/m0-publish (lib/daemon-tick-telemetry.cjs, lib/on-demand-daemon-health.cjs,
+ * docs/retrieve-fix-02-timing-contract.md). Change both sides together.
+ *
+ * Worker obligations:
+ *   - Writes .companion-on-demand-daemon-health.json with state ready|busy at least every
+ *     WORKER_IDLE_HEARTBEAT_TARGET_MS while idle.
+ *   - Should block for at most WORKER_MAX_UNCLAIMED_BLOCK_MS without a claim (process-query cache
+ *     synchronous fallback after expiry: 1 inventory + 2 identity queries, ~0.3-0.5 s each).
+ *     This is a design budget the worker reports breaches of, not a worker-side timeout.
+ *   - Before blocking GitHub work for a RETRIEVE, writes busy + retrieve_request_id +
+ *     retrieve_deadline_ms; the claim covers that request until the deadline.
+ *   - On clean or failed exit writes state stopped|exited_unexpected|startup_failed.
+ *
+ * Engine obligations:
+ *   - Heartbeat age <= DAEMON_HEALTH_STALE_MS: worker serving.
+ *   - Stale but younger than DAEMON_HEALTH_OFFLINE_CONFIRM_MS: suspect; keep the request pending.
+ *   - Offline (terminate the request with RELAY_OFFLINE) only on genuine evidence: no worker
+ *     markers at all, a terminal worker state, a dead worker PID, a future timestamp, heartbeat
+ *     staleness beyond DAEMON_HEALTH_OFFLINE_CONFIRM_MS (claims honoured to their deadline), or an
+ *     unreadable health record for longer than that window.
+ *   - A RETRIEVE nobody claims within RETRIEVE_PICKUP_TIMEOUT_MS fails even with a fresh heartbeat.
+ */
+const long long RELAY_OFFLINE_GRACE_MS = 2500;
+const long long DAEMON_HEALTH_STALE_MS = 4000;
+const long long WORKER_IDLE_HEARTBEAT_TARGET_MS = 1000;
+const long long WORKER_MAX_UNCLAIMED_BLOCK_MS = 15000;
+const long long DAEMON_HEALTH_OFFLINE_CONFIRM_MS = 20000;
+const long long RETRIEVE_PICKUP_TIMEOUT_MS = 30000;
+
+enum DaemonServingState
+{
+	DAEMON_SERVING = 0,
+	DAEMON_SUSPECT,
+	DAEMON_OFFLINE
+};
+
+struct DaemonServingAssessment
+{
+	DaemonServingState state;
+	/** Short machine-readable reason (fresh, claimed, stale_unconfirmed, pid_dead, ...). */
+	std::string reason;
+	long long heartbeat_age_ms;
+	/** Health record names this RETRIEVE as claimed (busy + retrieve_request_id), any deadline. */
+	bool retrieve_claimed;
+	DaemonServingAssessment();
+};
+
+/** Process liveness probe; returns true when the PID is a live process. */
+typedef bool (*ProcessAliveProbe)(int pid);
+/** Test hook: replace the Win32 liveness probe (0 restores the default). */
+void setProcessAliveProbeForTesting(ProcessAliveProbe probe);
+/** Classify worker health for a pending request (pure apart from the health/ready file reads). */
+DaemonServingAssessment assessDaemonServing(const std::string &relayDir, long long wallNowMs,
+	const std::string &retrieveRequestId, long long requestCreatedAtMs);
+/** Append one {"kind":...} line to companion-on-demand-relay-transactions.jsonl (diagnostics). */
+void appendRelayUiEventDiagnostic(const char *kind, const std::string &extraJsonFields);
+/**
+ * True when a routine automatic RETRIEVE should leave the displayed status alone: the current
+ * status is a terminal RETRIEVE carrying a concrete order outcome (last_command_id + status).
+ */
+bool shouldKeepOutcomeLabelForAutoPoll(const RelayStatusView &status);
+
+
 } // namespace CompanionOnDemandRelayCore
 
 } // namespace OpenXcom

@@ -21,6 +21,7 @@
 #include "CompanionGroundInventoryCore.h"
 #include "CompanionItemResearchEligibilityCore.h"
 #include "CompanionSha256.h"
+#include "CompanionPersistenceWorker.h"
 #include "CompanionRulesReferenceExport.h"
 #include "CompanionEventLog.h"
 #include "CompanionPerceptionLog.h"
@@ -39,6 +40,10 @@
 #include "Logger.h"
 #include <yaml-cpp/yaml.h>
 #include <chrono>
+#include <deque>
+#include <memory>
+#include <thread>
+#include <utility>
 #include <cstdlib>
 #include <string>
 #include <algorithm>
@@ -134,10 +139,13 @@ std::vector<int> collectPublishableLivePlayerUnitIds(SavedBattleGame *battle, Sa
 	return ids;
 }
 
-bool tryPublishSoldierControlBesideSnapshot(
+/// Builds companion-soldier-control.json on the game thread (R04-02: the write may be deferred).
+bool prepareSoldierControlBesideSnapshot(
 	SavedBattleGame *battle,
 	SavedGame *campaign,
-	const std::string &snapshotDirectoryPath)
+	const std::string &snapshotDirectoryPath,
+	std::string *outDestPath,
+	std::string *outJsonUtf8)
 {
 	if (battle == 0 || campaign == 0 || snapshotDirectoryPath.empty())
 	{
@@ -168,13 +176,27 @@ bool tryPublishSoldierControlBesideSnapshot(
 		return false;
 	}
 
-	const std::string destPath = joinControlPath(snapshotDirectoryPath, "companion-soldier-control.json");
-	if (!CompanionSoldierControlPublishCore::writeControlFileAtomically(destPath, plan.jsonUtf8))
+	*outDestPath = joinControlPath(snapshotDirectoryPath, "companion-soldier-control.json");
+	*outJsonUtf8 = plan.jsonUtf8;
+	return true;
+}
+
+bool tryPublishSoldierControlBesideSnapshot(
+	SavedBattleGame *battle,
+	SavedGame *campaign,
+	const std::string &snapshotDirectoryPath)
+{
+	std::string destPath;
+	std::string jsonUtf8;
+	if (!prepareSoldierControlBesideSnapshot(battle, campaign, snapshotDirectoryPath, &destPath, &jsonUtf8))
+	{
+		return false;
+	}
+	if (!CompanionSoldierControlPublishCore::writeControlFileAtomically(destPath, jsonUtf8))
 	{
 		Log(LOG_WARNING) << "Companion soldier control: atomic write failed: " << destPath;
 		return false;
 	}
-
 	return true;
 }
 
@@ -1471,7 +1493,119 @@ YAML::Node CompanionSnapshotBuild::buildAarTacticalTerminal(SavedBattleGame *bat
 	return buildAarTacticalTerminalYaml(battle, resolvedCampaign, mod, language);
 }
 
-bool CompanionSnapshot::tryExport(SavedBattleGame *battle, std::string *outSnapshotSha256, Mod *mod)
+namespace
+{
+
+/// R04-02: the file writes of one snapshot export, captured on the game thread. Run inline or on the
+/// persistence worker; it touches no game objects and does not log (the game thread logs its messages).
+struct SnapshotExportWriteJob : CompanionPersistenceWorker::Job
+{
+	std::string snapshotPath;
+	std::string yamlUtf8;
+	std::string digest;
+	int exportSeq;
+	std::string sessionId;
+	int turn;
+	bool writeManualV5;
+	CompanionManualV5Export::ManualV5ExportInput manualInput;
+	bool clearManualNotice;
+	std::string snapshotDir;
+	long long exportedAtMs;
+	bool writeControl;
+	std::string controlPath;
+	std::string controlJson;
+	bool writeRules;
+	CompanionRulesReferenceExport::Prepared rules;
+	// Results, read on the game thread after `done`.
+	bool snapshotWritten;
+	std::vector<std::pair<SeverityLevel, std::string> > messages;
+
+	SnapshotExportWriteJob()
+		: exportSeq(0), turn(0), writeManualV5(false), manualInput(), clearManualNotice(false), exportedAtMs(0),
+		  writeControl(false), writeRules(false), snapshotWritten(false)
+	{
+	}
+
+	void run()
+	{
+		snapshotWritten = CompanionSnapshotExportCore::writeSnapshotAtomically(snapshotPath.c_str(), yamlUtf8);
+		if (!snapshotWritten)
+		{
+			messages.push_back(std::make_pair(LOG_WARNING, "Companion snapshot: atomic write failed: " + snapshotPath));
+			return;
+		}
+		if (writeManualV5)
+		{
+			const CompanionManualV5Export::ManualV5ExportResult manualOutcome =
+				CompanionManualV5Export::tryWriteManualV5OversizeExport(manualInput);
+			if (!manualOutcome.artifactWritten)
+			{
+				messages.push_back(std::make_pair(LOG_WARNING,
+					"Companion manual v5 export failed after v4 fallback: " + manualOutcome.diagnostic));
+			}
+		}
+		else if (clearManualNotice)
+		{
+			CompanionManualV5Export::clearEngineManualUploadNoticeForSession(snapshotDir, sessionId, exportedAtMs);
+		}
+		if (writeControl && !CompanionSoldierControlPublishCore::writeControlFileAtomically(controlPath, controlJson))
+		{
+			messages.push_back(std::make_pair(LOG_WARNING, "Companion soldier control: atomic write failed: " + controlPath));
+			messages.push_back(std::make_pair(LOG_WARNING,
+				std::string("Companion soldier control: publication failed (snapshot export succeeded)")));
+		}
+		if (writeRules)
+		{
+			if (CompanionSnapshotExportCore::writeUtf8FileAtomically(rules.destPath, rules.jsonUtf8))
+			{
+				messages.push_back(std::make_pair(LOG_INFO,
+					"Companion rules reference: wrote " + rules.destPath + rules.logSuffix));
+			}
+			else
+			{
+				messages.push_back(std::make_pair(LOG_WARNING,
+					"Companion rules reference: atomic write failed: " + rules.destPath));
+				messages.push_back(std::make_pair(LOG_WARNING,
+					std::string("Companion rules reference: export failed (snapshot export succeeded)")));
+			}
+		}
+	}
+};
+
+typedef std::shared_ptr<SnapshotExportWriteJob> SnapshotExportWriteJobPtr;
+
+/// Deferred exports in submission order; the worker completes them in the same order.
+std::deque<SnapshotExportWriteJobPtr> g_deferredExports;
+
+/// Room left for the claim-log appends and projections that follow a terminal result.
+const std::size_t DEFERRED_EXPORT_QUEUE_RESERVE = 8;
+/// Bound for synchronous export paths (F6 briefing, ownership change, hotkeys) waiting for deferred writes.
+const int DEFERRED_EXPORT_WAIT_MS = 2000;
+
+/// Game thread, after the writes: log, then record the export only if the snapshot is on disk.
+void completeSnapshotExport(const SnapshotExportWriteJob &job, SavedBattleGame *battle)
+{
+	for (std::vector<std::pair<SeverityLevel, std::string> >::const_iterator it = job.messages.begin();
+	     it != job.messages.end(); ++it)
+	{
+		Log(it->first) << it->second;
+	}
+	if (!job.snapshotWritten)
+	{
+		return;
+	}
+	CompanionCommandRuntime::noteSnapshotExportSha256(job.digest);
+	CompanionCommandRuntime::noteSnapshotExportStateVersion(job.exportSeq);
+	CompanionRelayPublicationFreshnessCore::noteSnapshotExportBinding(job.exportSeq, job.digest, job.sessionId, job.turn);
+	if (battle != 0 && battle->getCompanionEventLog().getSessionId() == job.sessionId)
+	{
+		CompanionCommandRuntime::archiveStaleInboxAfterSnapshotExport(battle, job.digest);
+	}
+}
+
+/// Captures one export on the game thread. Returns false where the old export returned false before writing.
+bool prepareSnapshotExport(
+	SavedBattleGame *battle, std::string *outSnapshotSha256, Mod *mod, SnapshotExportWriteJob *job)
 {
 	if (battle == 0)
 	{
@@ -1518,101 +1652,206 @@ bool CompanionSnapshot::tryExport(SavedBattleGame *battle, std::string *outSnaps
 	}
 
 	std::string exportDigest;
-	if (outSnapshotSha256 != 0)
-	{
-		if (!CompanionSha256::digestHexLowerUtf8(resolved.yamlUtf8, outSnapshotSha256))
-		{
-			return false;
-		}
-		exportDigest = *outSnapshotSha256;
-	}
-	else
-	{
-		if (!CompanionSha256::digestHexLowerUtf8(resolved.yamlUtf8, &exportDigest))
-		{
-			return false;
-		}
-	}
-
-	if (!CompanionSnapshotExportCore::writeSnapshotAtomically(path, resolved.yamlUtf8))
+	if (!CompanionSha256::digestHexLowerUtf8(resolved.yamlUtf8, &exportDigest))
 	{
 		return false;
 	}
-
-	CompanionCommandRuntime::noteSnapshotExportSha256(exportDigest);
-	const int exportSeq = battle->getCompanionEventLog().getLatestSeq();
-	CompanionCommandRuntime::noteSnapshotExportStateVersion(exportSeq);
-	CompanionRelayPublicationFreshnessCore::noteSnapshotExportBinding(
-		exportSeq,
-		exportDigest,
-		battle->getCompanionEventLog().getSessionId(),
-		battle->getTurn());
-
-	std::string archiveDigest;
-	if (outSnapshotSha256 != 0 && !outSnapshotSha256->empty())
+	if (outSnapshotSha256 != 0)
 	{
-		archiveDigest = *outSnapshotSha256;
-	}
-	else
-	{
-		CompanionSha256::digestHexLowerUtf8(resolved.yamlUtf8, &archiveDigest);
+		*outSnapshotSha256 = exportDigest;
 	}
 
-	const std::string snapshotDir = CompanionBriefingTestSupport::parentDirectoryOfSnapshotPath(path);
-	const long long exportedAtMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	job->snapshotPath = path;
+	job->yamlUtf8 = resolved.yamlUtf8;
+	job->digest = exportDigest;
+	job->exportSeq = battle->getCompanionEventLog().getLatestSeq();
+	job->sessionId = battle->getCompanionEventLog().getSessionId();
+	job->turn = battle->getTurn();
+	job->snapshotDir = CompanionBriefingTestSupport::parentDirectoryOfSnapshotPath(path);
+	job->exportedAtMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::system_clock::now().time_since_epoch()).count());
-	const std::string sessionId = battle->getCompanionEventLog().getSessionId();
 	if (resolved.terrainOmittedDueToSize)
 	{
-		CompanionManualV5Export::ManualV5ExportInput manualInput = {};
-		manualInput.snapshotDir = snapshotDir;
-		manualInput.sessionId = sessionId;
-		manualInput.turn = battle->getTurn();
-		manualInput.v5YamlUtf8 = v5YamlUtf8;
-		manualInput.automaticYamlUtf8 = resolved.yamlUtf8;
-		manualInput.v5AttemptedBytes = resolved.v5AttemptedBytes;
-		manualInput.v4FallbackBytes = resolved.v4FallbackBytes;
-		manualInput.exportedAtMs = exportedAtMs;
-		if (outSnapshotSha256 != 0 && !outSnapshotSha256->empty())
-		{
-			manualInput.automaticSnapshotSha256 = *outSnapshotSha256;
-		}
-		else
-		{
-			std::string automaticDigest;
-			if (CompanionSha256::digestHexLowerUtf8(resolved.yamlUtf8, &automaticDigest))
-			{
-				manualInput.automaticSnapshotSha256 = automaticDigest;
-			}
-		}
-		const CompanionManualV5Export::ManualV5ExportResult manualOutcome =
-			CompanionManualV5Export::tryWriteManualV5OversizeExport(manualInput);
-		if (!manualOutcome.artifactWritten)
-		{
-			Log(LOG_WARNING) << "Companion manual v5 export failed after v4 fallback: "
-			                 << manualOutcome.diagnostic;
-		}
+		job->writeManualV5 = true;
+		job->manualInput.snapshotDir = job->snapshotDir;
+		job->manualInput.sessionId = job->sessionId;
+		job->manualInput.turn = job->turn;
+		job->manualInput.v5YamlUtf8 = v5YamlUtf8;
+		job->manualInput.automaticYamlUtf8 = resolved.yamlUtf8;
+		job->manualInput.v5AttemptedBytes = resolved.v5AttemptedBytes;
+		job->manualInput.v4FallbackBytes = resolved.v4FallbackBytes;
+		job->manualInput.exportedAtMs = job->exportedAtMs;
+		job->manualInput.automaticSnapshotSha256 = exportDigest;
 	}
 	else if (resolved.schemaVersion == 5)
 	{
-		CompanionManualV5Export::clearEngineManualUploadNoticeForSession(snapshotDir, sessionId, exportedAtMs);
+		job->clearManualNotice = true;
 	}
-	if (!tryPublishSoldierControlBesideSnapshot(battle, campaign, snapshotDir))
+	if (prepareSoldierControlBesideSnapshot(battle, campaign, job->snapshotDir, &job->controlPath, &job->controlJson))
+	{
+		job->writeControl = true;
+	}
+	else
 	{
 		Log(LOG_WARNING) << "Companion soldier control: publication failed (snapshot export succeeded)";
 	}
 	if (mod != 0 && campaign != 0)
 	{
-		if (!CompanionRulesReferenceExport::tryExport(campaign, mod))
+		if (CompanionRulesReferenceExport::prepare(campaign, mod, &job->rules))
+		{
+			job->writeRules = true;
+		}
+		else
 		{
 			Log(LOG_WARNING) << "Companion rules reference: export failed (snapshot export succeeded)";
 		}
 	}
-	if (!archiveDigest.empty())
-	{
-		CompanionCommandRuntime::archiveStaleInboxAfterSnapshotExport(battle, archiveDigest);
-	}
+	return true;
+}
 
+} // namespace
+
+/// One export attempt (AUDIT-10 A10-04). Holds the write job when one was created, so the attempt's
+/// own outcome is known: FIFO orders attempted writes but cannot prove that a given digest was published.
+struct CompanionSnapshot::ExportAttempt
+{
+	SnapshotExportWriteJobPtr job; ///< null when the write was never attempted (admission refused)
+	std::string digest;
+	long long synchronousMs;       ///< -1 unless the write ran on the calling thread as a fallback
+	ExportAttempt() : synchronousMs(-1) {}
+};
+
+namespace
+{
+
+bool tryExportImpl(SavedBattleGame *battle, std::string *outSnapshotSha256, Mod *mod, bool deferWrites,
+	CompanionSnapshot::ExportAttemptPtr *attemptOut = 0)
+{
+	if (attemptOut != 0)
+	{
+		attemptOut->reset();
+	}
+	CompanionSnapshot::serviceDeferredExports(battle);
+	if (!deferWrites && !CompanionSnapshot::waitForDeferredExports())
+	{
+		Log(LOG_WARNING) << "Companion snapshot: export skipped (deferred snapshot export still pending)";
+		return false;
+	}
+	SnapshotExportWriteJobPtr job(new SnapshotExportWriteJob());
+	if (!prepareSnapshotExport(battle, outSnapshotSha256, mod, job.get()))
+	{
+		return false;
+	}
+	CompanionSnapshot::ExportAttemptPtr attempt(new CompanionSnapshot::ExportAttempt());
+	attempt->digest = job->digest;
+	if (attemptOut != 0)
+	{
+		*attemptOut = attempt;
+	}
+	if (deferWrites)
+	{
+		const bool admitted =
+			CompanionPersistenceWorker::pending() + DEFERRED_EXPORT_QUEUE_RESERVE < CompanionPersistenceWorker::QUEUE_CAPACITY &&
+			CompanionPersistenceWorker::submit(job);
+		if (admitted)
+		{
+			attempt->job = job;
+			g_deferredExports.push_back(job);
+			CompanionSnapshot::serviceDeferredExports(battle); // inline mode: already complete
+			return job->done.load(std::memory_order_acquire) ? job->snapshotWritten : true;
+		}
+		if (!g_deferredExports.empty())
+		{
+			// Writing here could be overtaken by an older queued write of the same files. The prepared
+			// digest was never published: the attempt says so (no job).
+			Log(LOG_WARNING) << "Companion snapshot: export skipped (persistence queue full)";
+			return false;
+		}
+	}
+	attempt->job = job;
+	const long long startedMs = CompanionPersistenceWorker::monotonicMs();
+	job->run();
+	job->done.store(true, std::memory_order_release);
+	if (deferWrites)
+	{
+		attempt->synchronousMs = CompanionPersistenceWorker::monotonicMs() - startedMs;
+	}
+	completeSnapshotExport(*job, battle);
+	return job->snapshotWritten;
+}
+
+} // namespace
+
+bool CompanionSnapshot::tryExportDeferred(SavedBattleGame *battle, std::string *outSnapshotSha256, Mod *mod,
+	ExportAttemptPtr *attempt)
+{
+	return tryExportImpl(battle, outSnapshotSha256, mod, true, attempt);
+}
+
+CompanionSnapshot::ExportPublication CompanionSnapshot::exportPublication(const ExportAttemptPtr &attempt)
+{
+	if (!attempt)
+	{
+		return EXPORT_NOT_PREPARED;
+	}
+	if (!attempt->job)
+	{
+		return EXPORT_ADMISSION_REFUSED;
+	}
+	if (!attempt->job->done.load(std::memory_order_acquire))
+	{
+		return EXPORT_PENDING;
+	}
+	return attempt->job->snapshotWritten ? EXPORT_PUBLISHED : EXPORT_WRITE_FAILED;
+}
+
+std::string CompanionSnapshot::exportAttemptDigest(const ExportAttemptPtr &attempt)
+{
+	return attempt ? attempt->digest : std::string();
+}
+
+long long CompanionSnapshot::exportAttemptSynchronousMsForTests(const ExportAttemptPtr &attempt)
+{
+	return attempt ? attempt->synchronousMs : -1;
+}
+
+bool CompanionSnapshot::tryExport(SavedBattleGame *battle, std::string *outSnapshotSha256, Mod *mod)
+{
+	return tryExportImpl(battle, outSnapshotSha256, mod, false);
+}
+
+bool CompanionSnapshot::tryExportDeferred(SavedBattleGame *battle, std::string *outSnapshotSha256, Mod *mod)
+{
+	return tryExportImpl(battle, outSnapshotSha256, mod, true);
+}
+
+void CompanionSnapshot::serviceDeferredExports(SavedBattleGame *battle)
+{
+	while (!g_deferredExports.empty() && g_deferredExports.front()->done.load(std::memory_order_acquire))
+	{
+		const SnapshotExportWriteJobPtr job = g_deferredExports.front();
+		g_deferredExports.pop_front();
+		completeSnapshotExport(*job, battle);
+	}
+}
+
+bool CompanionSnapshot::waitForDeferredExports(SavedBattleGame *battle)
+{
+	if (g_deferredExports.empty())
+	{
+		return true;
+	}
+	const long long deadline = CompanionPersistenceWorker::monotonicMs() + DEFERRED_EXPORT_WAIT_MS;
+	while (!g_deferredExports.back()->done.load(std::memory_order_acquire))
+	{
+		if (CompanionPersistenceWorker::monotonicMs() >= deadline)
+		{
+			serviceDeferredExports(battle);
+			return false;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	serviceDeferredExports(battle);
 	return true;
 }
 
@@ -1625,6 +1864,11 @@ bool CompanionSnapshot::tryPublishSoldierControl(SavedBattleGame *battle, SavedG
 	const char *path = std::getenv("OPENXCOM_COMPANION_SNAPSHOT_PATH");
 	if (path == 0 || path[0] == '\0')
 	{
+		return false;
+	}
+	if (!waitForDeferredExports(battle))
+	{
+		Log(LOG_WARNING) << "Companion soldier control: publish skipped (deferred snapshot export still pending)";
 		return false;
 	}
 	const std::string snapshotDir = CompanionBriefingTestSupport::parentDirectoryOfSnapshotPath(path);

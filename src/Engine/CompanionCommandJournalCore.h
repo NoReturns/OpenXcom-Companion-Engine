@@ -27,10 +27,29 @@ enum JournalReadiness
 	JOURNAL_UNREADABLE
 };
 
+/// Stage 4 (R03) additive claim record. Absent in journals written by older engines.
+struct LastClaimRecord
+{
+	std::string commandId;
+	std::string sessionId;
+	std::string commandType;
+	int turn;
+	std::string inboxSha256;
+	long long claimSeq;
+	std::string claimedAt;
+	std::string phase; ///< claimed | terminal_promoted | tombstoned_not_executed | terminal_uncertain_promoted
+	std::string resultSha256;
+};
+
 struct CommandJournalDocument
 {
 	int schemaVersion;
 	std::vector<std::string> commandIds;
+	/// Stage 4 additive fields (schema_version stays 1; old engines ignore them).
+	std::string journalInstance; ///< empty: absent (new-format field never written or stripped)
+	long long claimSeq;
+	bool hasLastClaim;
+	LastClaimRecord lastClaim;
 };
 
 bool parseCommandJournalJson(const std::string &json, CommandJournalDocument *out);

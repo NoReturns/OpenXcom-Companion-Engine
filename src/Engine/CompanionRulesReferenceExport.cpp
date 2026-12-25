@@ -5,6 +5,7 @@
 #include "CompanionRulesReferenceExportCore.h"
 #include "CompanionBriefingTestSupport.h"
 #include "CompanionSnapshotExportCore.h"
+#include "CompanionSnapshot.h"
 #include "../Savegame/SavedGame.h"
 #include "../Savegame/GameTime.h"
 #include "../Mod/Mod.h"
@@ -17,6 +18,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <map>
+#include <sstream>
 
 namespace OpenXcom
 {
@@ -288,6 +290,28 @@ bool CompanionRulesReferenceExport::snapshotPathConfigured()
 
 bool CompanionRulesReferenceExport::tryExport(SavedGame *save, Mod *mod)
 {
+	// R04-02: a terminal snapshot export may still be writing this file on the persistence worker.
+	if (!CompanionSnapshot::waitForDeferredExports())
+	{
+		Log(LOG_WARNING) << "Companion rules reference: skipped (deferred snapshot export still pending)";
+		return false;
+	}
+	Prepared prepared;
+	if (!prepare(save, mod, &prepared))
+	{
+		return false;
+	}
+	if (!CompanionSnapshotExportCore::writeUtf8FileAtomically(prepared.destPath, prepared.jsonUtf8))
+	{
+		Log(LOG_WARNING) << "Companion rules reference: atomic write failed: " << prepared.destPath;
+		return false;
+	}
+	Log(LOG_INFO) << "Companion rules reference: wrote " << prepared.destPath << prepared.logSuffix;
+	return true;
+}
+
+bool CompanionRulesReferenceExport::prepare(SavedGame *save, Mod *mod, Prepared *out)
+{
 	if (!snapshotPathConfigured())
 	{
 		Log(LOG_INFO) << "Companion rules reference: skipped (OPENXCOM_COMPANION_SNAPSHOT_PATH not set)";
@@ -368,16 +392,11 @@ bool CompanionRulesReferenceExport::tryExport(SavedGame *save, Mod *mod)
 		return false;
 	}
 
-	const std::string destPath = joinPath(outputDir, CompanionRulesReferenceExportCore::RULES_REFERENCE_FILENAME);
-	if (!CompanionSnapshotExportCore::writeUtf8FileAtomically(destPath, built.jsonUtf8))
-	{
-		Log(LOG_WARNING) << "Companion rules reference: atomic write failed: " << destPath;
-		return false;
-	}
-
-	Log(LOG_INFO) << "Companion rules reference: wrote " << destPath
-	              << " items=" << items.size()
-	              << " revision=" << built.contentRevisionSha256.substr(0, 12);
+	out->destPath = joinPath(outputDir, CompanionRulesReferenceExportCore::RULES_REFERENCE_FILENAME);
+	out->jsonUtf8 = built.jsonUtf8;
+	std::ostringstream suffix;
+	suffix << " items=" << items.size() << " revision=" << built.contentRevisionSha256.substr(0, 12);
+	out->logSuffix = suffix.str();
 	return true;
 }
 

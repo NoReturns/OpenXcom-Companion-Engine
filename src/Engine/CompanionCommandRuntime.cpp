@@ -7,6 +7,9 @@
 #include "CompanionDropGroundPlacementCore.h"
 #include "CompanionRelayPublicationFreshnessCore.h"
 #include "CompanionCommandJournalCore.h"
+#include "CompanionCommandDurabilityCore.h"
+#include "CompanionCommandClaimLog.h"
+#include "CompanionPersistenceWorker.h"
 #include "CompanionJsonLite.h"
 #include "CompanionCampaignOwnershipCore.h"
 #include "CompanionTacticalAuthorityCore.h"
@@ -47,6 +50,8 @@
 #include "Options.h"
 #include <chrono>
 #include <cstdio>
+#include <deque>
+#include <memory>
 #include <fstream>
 #include <sstream>
 #include <set>
@@ -115,6 +120,11 @@ const char *SNAPSHOT_ENV = "OPENXCOM_COMPANION_SNAPSHOT_PATH";
 	std::string snapActionResult;
 	std::string walkActionResult;
 	long long rosterCasualtyDeferStartedAtMs;
+	long long inFlightAuthorityObsGen;
+	long long fireBattleGeneration;
+	bool dispatchAuthorityPermitted;
+	bool dispatchControlPresent;
+	std::string dispatchControlJson;
 	int tuAtAcceptance;
 	int directedFireTuCost;
 	int directedFireFacingStepsEstimate;
@@ -124,10 +134,17 @@ const char *SNAPSHOT_ENV = "OPENXCOM_COMPANION_SNAPSHOT_PATH";
 	CompanionTacticalMcHostileAuthorityCore::McRemoteAuthorityInput mcMoveAuthority;
 	CompanionTacticalMcHostileAuthorityCore::McRemoteAuthorityInput mcFireAuthority;
 	CompanionTacticalMcHostileAuthorityCore::McRemoteAuthorityInput mcEquipmentAuthority;
+	/// AUDIT-10 P03-D1: a directed-fire, THROW or launch command (roster, HWP, MC) lost AI authority in flight.
+	/// Latched once per command: native cancellation is requested once, and the interruption (and whether
+	/// the ownership context was unavailable) stands until the native action settles.
+	bool authorityRevokedInFlight;
+	bool authorityRevokedContextUnavailable;
 };
 
 ActiveCommand g_active = {};
 int g_commandTickDepth = 0;
+/// AUDIT-10 P03-D1: native cancellations requested for in-flight authority loss (process lifetime).
+long long g_inFlightNativeCancelRequests = 0;
 
 static void clearRosterCasualtyDeferClock();
 static void beginInFlightCommand();
@@ -137,6 +154,15 @@ static bool shouldDelayInFlightTerminalCompletion(
 	CompanionCommandCore::CommandLifecycleStatus terminal);
 std::string g_lastSnapshotSha256;
 Mod *g_rulesReferenceExportMod = 0;
+/// AUDIT-10 A10-04: the post-effect export a terminal result names, until that terminal is persisted.
+/// A prepared digest is not published bytes; the terminal claims it only after the attempt is published.
+struct TerminalSnapshotClaim
+{
+	std::string digest;
+	CompanionSnapshot::ExportAttemptPtr attempt;
+	bool requested = false;
+};
+TerminalSnapshotClaim g_terminalSnapshotClaim;
 
 namespace
 {
@@ -196,6 +222,12 @@ static bool isMeleeKind(ActiveCommand::Kind kind)
 static bool isThrowOrGuidedLaunchKind(ActiveCommand::Kind kind)
 {
 	return isThrowKind(kind) || isGuidedLaunchKind(kind);
+}
+
+/// Roster orders whose native action carries the in-flight generation. MC and HWP variants stay untagged.
+static bool isTaggedThrowOrLaunchKind(ActiveCommand::Kind kind)
+{
+	return kind == ActiveCommand::KIND_THROW || kind == ActiveCommand::KIND_GUIDED_LAUNCH;
 }
 
 static bool isAsyncProjectileKind(ActiveCommand::Kind kind)
@@ -1564,18 +1596,12 @@ bool journalContainsCommandId(const std::string &journalJson, const std::string 
 	return CompanionCommandJournalCore::journalJsonContainsCommandId(journalJson, commandId);
 }
 
+/// Stage 4 revision 4: the claim log records every consumed id when it is claimed. The legacy
+/// journal is no longer rewritten per command (it stays the migration source and rollback target).
 void appendJournalEntry(const std::string &journalPath, const std::string &commandId)
 {
-	CompanionCommandJournalCore::appendCommandJournalEntry(journalPath, commandId);
-}
-
-static void writeResultFile(const std::string &resultPath, const std::string &json)
-{
-	std::ofstream out(resultPath.c_str(), std::ios::out | std::ios::trunc | std::ios::binary);
-	if (out)
-	{
-		out << json;
-	}
+	(void)journalPath;
+	(void)commandId;
 }
 
 void rejectCommand(const std::string &resultPath, const CompanionCommandCore::MoveCommandParsed &parsed,
@@ -2317,139 +2343,6 @@ void rejectDropCommand(const std::string &resultPath,
 	writeResultFile(resultPath, json);
 }
 
-static bool rejectUnreadableCommandJournal(
-	const std::string &resultPath,
-	const std::string &journalJson,
-	const std::string &inboxDigest,
-	const CompanionCommandCore::MoveCommandParsed *moveRejectTemplate,
-	const CompanionCommandCore::KneelCommandParsed *kneelRejectTemplate,
-	const CompanionCommandCore::SnapShotCommandParsed *snapRejectTemplate,
-	const CompanionCommandCore::PrimeCommandParsed *primeRejectTemplate,
-	const CompanionCommandCore::ThrowCommandParsed *throwRejectTemplate,
-	const CompanionCommandCore::GuidedLaunchCommandParsed *guidedLaunchRejectTemplate,
-	const CompanionCommandCore::ReloadCommandParsed *reloadRejectTemplate,
-	const CompanionCommandCore::UnloadCommandParsed *unloadRejectTemplate,
-	const CompanionCommandCore::InventoryMoveCommandParsed *inventoryMoveRejectTemplate,
-	const CompanionCommandCore::PickupCommandParsed *pickupRejectTemplate,
-	const CompanionCommandCore::DropCommandParsed *dropRejectTemplate,
-	const CompanionCommandCore::MedikitCommandParsed *medikitRejectTemplate,
-	const CompanionCommandCore::PsiPanicCommandParsed *psiPanicRejectTemplate = 0,
-	const CompanionCommandCore::PsiMindControlCommandParsed *psiMindControlRejectTemplate = 0,
-	const CompanionCommandCore::MeleeAttackCommandParsed *meleeRejectTemplate = 0,
-	const CompanionCommandCore::TurnFaceCommandParsed *turnFaceRejectTemplate = 0,
-	const CompanionCommandCore::HwpTurnCommandParsed *hwpTurnRejectTemplate = 0,
-	const CompanionCommandCore::HwpFireCommandParsed *hwpFireRejectTemplate = 0,
-	const CompanionCommandCore::HwpGuidedLaunchCommandParsed *hwpGuidedLaunchRejectTemplate = 0,
-	const CompanionCommandCore::MindProbeUseCommandParsed *mindProbeRejectTemplate = 0)
-{
-	if (CompanionCommandJournalCore::classifyExistingJournalJson(journalJson) !=
-		CompanionCommandJournalCore::JOURNAL_UNREADABLE)
-	{
-		return false;
-	}
-	if (meleeRejectTemplate != 0)
-	{
-		rejectMeleeAttackCommand(resultPath, *meleeRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (psiMindControlRejectTemplate != 0)
-	{
-		rejectPsiMindControlCommand(resultPath, *psiMindControlRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (psiPanicRejectTemplate != 0)
-	{
-		rejectPsiPanicCommand(resultPath, *psiPanicRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (mindProbeRejectTemplate != 0)
-	{
-		rejectMindProbeUseCommand(resultPath, *mindProbeRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (medikitRejectTemplate != 0)
-	{
-		rejectMedikitCommand(resultPath, *medikitRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (reloadRejectTemplate != 0)
-	{
-		rejectReloadCommand(resultPath, *reloadRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (unloadRejectTemplate != 0)
-	{
-		rejectUnloadCommand(resultPath, *unloadRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (inventoryMoveRejectTemplate != 0)
-	{
-		rejectInventoryMoveCommand(resultPath, *inventoryMoveRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (pickupRejectTemplate != 0)
-	{
-		rejectPickupCommand(resultPath, *pickupRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (dropRejectTemplate != 0)
-	{
-		rejectDropCommand(resultPath, *dropRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (throwRejectTemplate != 0)
-	{
-		rejectThrowCommand(resultPath, *throwRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (guidedLaunchRejectTemplate != 0)
-	{
-		rejectGuidedLaunchCommand(resultPath, *guidedLaunchRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (primeRejectTemplate != 0)
-	{
-		rejectPrimeCommand(resultPath, *primeRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (snapRejectTemplate != 0)
-	{
-		rejectSnapShotCommand(resultPath, *snapRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (kneelRejectTemplate != 0)
-	{
-		rejectKneelCommand(resultPath, *kneelRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (turnFaceRejectTemplate != 0)
-	{
-		rejectTurnFaceCommand(resultPath, *turnFaceRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	else if (hwpTurnRejectTemplate != 0)
-	{
-		rejectHwpTurnCommand(resultPath, *hwpTurnRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest, Position(0, 0, 0), 0, -1);
-	}
-	else if (hwpFireRejectTemplate != 0)
-	{
-		rejectHwpFireCommand(resultPath, *hwpFireRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest, Position(0, 0, 0), 0, 0, -1);
-	}
-	else if (hwpGuidedLaunchRejectTemplate != 0)
-	{
-		rejectHwpGuidedLaunchCommand(resultPath, *hwpGuidedLaunchRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest, Position(0, 0, 0), 0, 0, -1);
-	}
-	else if (moveRejectTemplate != 0)
-	{
-		rejectCommand(resultPath, *moveRejectTemplate, "JOURNAL_MALFORMED",
-			"Tactical command journal is unreadable.", inboxDigest);
-	}
-	return true;
-}
-
 bool applyDuplicateInboxDecision(
 	CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision,
 	const std::string &commandId,
@@ -2605,6 +2498,1899 @@ bool applyDuplicateInboxDecision(
 		return false;
 	}
 }
+
+// =============================================================================================
+// REMEDIATION-P0 Stage 4 (R03): durable pre-effect claim, checked result promotion with
+// receipt precedence, restart resolution. Design: companion/docs/
+// REMEDIATION-P0-STAGE4-DURABILITY-DESIGN.md §6.3, §6.4, §18.4.
+// =============================================================================================
+
+namespace Durable = CompanionCommandDurabilityCore;
+namespace ClaimLog = CompanionCommandClaimLog;
+namespace Worker = CompanionPersistenceWorker;
+
+// ---------------------------------------------------------------------------------------------
+// Stage 4 revision 4 (§19.2–§19.3): the append-only claim log is the authority for claims,
+// tombstones, session refusals and terminal receipts. Its index lives on the game thread; all
+// file-system work runs on the persistence worker. The game thread submits jobs and observes their
+// completion on later ticks (immediately in inline mode); it never waits for storage.
+// ---------------------------------------------------------------------------------------------
+
+struct ClaimGateContext
+{
+	std::string commandId;
+	std::string inboxDigest;
+	std::string commandSessionId;
+	std::string commandType;
+	int turn;
+	std::string liveSessionId;
+	bool battleInitialized;
+	std::string resultPath;
+	std::string conflictPath;
+	long long battleGeneration;
+	ClaimGateContext() : turn(0), battleInitialized(false), battleGeneration(0) {}
+};
+
+struct DurableClaimState
+{
+	bool claimActive;
+	bool handed;           ///< given to its handler: effects may have started
+	bool terminalPending;  ///< the terminal append is in flight or awaiting retry
+	int unhandedServices;
+	std::string commandId;
+	std::string inboxDigest;
+	std::string sessionId;
+	std::string commandType;
+	int turn;
+	std::string liveSessionId;
+	long long battleGeneration;
+	std::string resultPath;
+	long long claimSeq;
+	bool pinned;           ///< terminal append failed: retried, never re-executed
+	std::string pinnedJson;
+	long long nextPinnedRetryMs;
+	std::set<std::string> withheldIds; ///< uncertain claim appends: never executed in this process
+	std::string lastEngineStateKey;
+	std::set<std::string> loggedKeys;
+};
+
+DurableClaimState g_durable = {};
+
+/// Withdraw handshake (§6.6.2, §18.5): the last request serviced and its acknowledgement.
+struct WithdrawServiceState
+{
+	std::string lastNonce;
+	std::string lastDisposition;
+	long long ackSeq;
+	std::string lastAckJson;
+};
+
+WithdrawServiceState g_withdraw = {};
+
+struct WithdrawRequest
+{
+	std::string commandId;
+	std::string inboxSha256;
+	std::string sessionId;
+	long long enginePid;
+	long long engineCreationMs;
+	std::string nonce;
+	std::string requestedAt;
+	WithdrawRequest() : enginePid(0), engineCreationMs(0) {}
+};
+
+/// Bumped whenever the battle the runtime serves changes (session/tactical context, save load).
+long long g_battleGeneration = 0;
+const SavedBattleGame *g_battleGenerationBattle = 0;
+/// Last inbox bytes the tick read (withdraw uses them for the tombstone's type and turn).
+std::string g_lastInboxBytes;
+/// Test harness only (AUDIT-10 Package 01): count of inbox reads the tick has acted on. Never read
+/// by production logic; it only lets a harness prove command pickup instead of inferring it.
+long long g_inboxObservationCountForTestHarness = 0;
+
+// ---- worker jobs ------------------------------------------------------------------------------
+
+struct OpenLogJob : Worker::Job
+{
+	Durable::CommandDirectory dir;
+	std::string nowIso;
+	std::string instance;
+	ClaimLog::OpenOutcome outcome;
+	bool resultPresent;
+	std::string resultJson;
+	OpenLogJob() : resultPresent(false) {}
+	void run()
+	{
+		outcome = ClaimLog::openClaimLog(dir, nowIso, instance);
+		resultPresent = Durable::readFileBytes(dir.resultPath, &resultJson);
+	}
+};
+
+struct AppendJob : Worker::Job
+{
+	std::shared_ptr<ClaimLog::OwnedLog> ownedLog;
+	unsigned long long offset;
+	std::string line;
+	bool reclassify;
+	std::string evidenceBackupsDir;
+	std::string evidenceId;
+	bool evidenceFound;
+	ClaimLog::AppendOutcome outcome;
+	AppendJob() : offset(0), reclassify(false), evidenceFound(false), outcome(ClaimLog::APPEND_FAILED) {}
+	void run()
+	{
+		if (!evidenceId.empty() && ClaimLog::targetedBackupEvidence(evidenceBackupsDir, evidenceId))
+		{
+			evidenceFound = true;
+			outcome = ClaimLog::APPEND_FAILED;
+			return;
+		}
+		outcome = ownedLog ? ClaimLog::appendOwnedLog(*ownedLog, offset, line, reclassify)
+			: ClaimLog::APPEND_RECOVERY_REQUIRED;
+	}
+};
+
+struct ProjectionJob : Worker::Job
+{
+	std::string dir;  ///< claim-log directory the projection belongs to (fence; AUDIT-10 Package 02)
+	std::string path;
+	std::string json;
+	std::string protectedId;
+	std::string protectedDigest;
+	ClaimLog::ProjectionOutcome outcome;
+	unsigned long osError; ///< platform error of a PROJECTION_FAILED write (diagnostics only)
+	ProjectionJob() : outcome(ClaimLog::PROJECTION_FAILED), osError(0) {}
+	void run() { outcome = ClaimLog::projectResultFile(path, json, protectedId, protectedDigest, &osError); }
+};
+
+struct AdvisoryWriteJob : Worker::Job
+{
+	std::string path;
+	std::string content;
+	bool ok;
+	AdvisoryWriteJob() : ok(false) {}
+	void run() { ok = ClaimLog::writeAdvisoryFile(path, content, 0, true); }
+};
+
+struct InboxQuarantineJob : Worker::Job
+{
+	std::string commandPath;
+	std::string backupsDir;
+	std::string prefix;
+	std::string commandId;
+	std::string digest;
+	bool ok;
+	InboxQuarantineJob() : ok(false) {}
+	void run() { ok = ClaimLog::quarantineInboxPlain(commandPath, backupsDir, prefix, commandId, digest); }
+};
+
+struct ReadFileJob : Worker::Job
+{
+	std::string path;
+	bool present;
+	std::string bytes;
+	ReadFileJob() : present(false) {}
+	void run() { present = Durable::readFileBytes(path, &bytes); }
+};
+
+struct InboxPollJob : ReadFileJob
+{
+	long long battleGeneration;
+	std::string session;
+	InboxPollJob() : battleGeneration(0) {}
+};
+
+/// Worker-mediated ownership observation for in-flight commands (AUDIT-09 / Stage 4).
+	struct InFlightAuthorityObsJob : Worker::Job
+{
+	std::string path;
+	bool present;
+	std::string bytes;
+	long long battleGeneration;
+	std::string sessionId;
+	std::string commandId;
+	int actorUnitId;
+	long long commandObsGeneration;
+	long long pollSeq;
+	long long acquiredAtMs;
+	InFlightAuthorityObsJob()
+		: present(false), battleGeneration(0), actorUnitId(0), commandObsGeneration(0), pollSeq(0), acquiredAtMs(0) {}
+	void run()
+	{
+		present = Durable::readFileBytes(path, &bytes);
+		acquiredAtMs = Worker::monotonicMs();
+	}
+};
+
+struct ValidatedInFlightAuthority
+{
+	long long commandObsGeneration;
+	long long pollSeq;
+	long long receivedAtMs;
+	bool controlPresent;
+	std::string controlJson;
+	ValidatedInFlightAuthority()
+		: commandObsGeneration(0), pollSeq(0), receivedAtMs(0), controlPresent(false) {}
+};
+
+static ValidatedInFlightAuthority g_validatedInFlightAuthority = {};
+
+/// Scheduling cadence for worker reads (not a freshness SLA).
+static const long long IN_FLIGHT_AUTHORITY_POLL_INTERVAL_MS = 250;
+/// Maximum age of a worker observation before additional authority-dependent effects stop.
+static const long long IN_FLIGHT_AUTHORITY_MAX_OBSERVATION_AGE_MS = 1000;
+/// Initial window to obtain the first worker observation after in-flight start.
+static const long long IN_FLIGHT_AUTHORITY_INITIAL_OBSERVATION_MAX_MS = 1000;
+/// Worker/job stall without any applicable observation (fail-closed).
+static const long long IN_FLIGHT_AUTHORITY_WORKER_STALL_MAX_MS = 10000;
+
+enum InFlightAuthorityResolveState
+{
+	IF_AUTH_RESOLVE_UNAVAILABLE,
+	IF_AUTH_RESOLVE_REVOKED,
+	IF_AUTH_RESOLVE_PERMITTED,
+	/// Still authorized; worker refresh outstanding; defer terminal only.
+	IF_AUTH_RESOLVE_PERMITTED_DEFER_TERMINAL
+};
+
+struct InFlightAuthorityResolveResult
+{
+	InFlightAuthorityResolveState state;
+	bool aiCommandPermitted;
+	InFlightAuthorityResolveResult()
+		: state(IF_AUTH_RESOLVE_UNAVAILABLE), aiCommandPermitted(false) {}
+};
+
+struct ClaimInputsJob : Worker::Job
+{
+	Durable::CommandDirectory dir;
+	std::string controlPath;
+	long long claimSeq;
+	long long battleGeneration;
+	bool inboxPresent;
+	bool controlPresent;
+	std::string inbox;
+	std::string control;
+	std::string withdraw;
+	ClaimInputsJob() : claimSeq(0), battleGeneration(0), inboxPresent(false), controlPresent(false) {}
+	void run()
+	{
+		inboxPresent = Durable::readFileBytes(dir.commandPath, &inbox);
+		controlPresent = Durable::readFileBytes(controlPath, &control);
+		Durable::readFileBytes(dir.withdrawPath, &withdraw);
+	}
+};
+
+enum AppendPurpose
+{
+	PURPOSE_NONE,
+	PURPOSE_CLAIM,
+	PURPOSE_TERMINAL,
+	PURPOSE_TOMBSTONE,
+	PURPOSE_SESSION_REJECTION
+};
+
+struct ClaimLogRuntime
+{
+	std::string dir;
+	bool ready;
+	std::shared_ptr<OpenLogJob> openJob;
+	long long nextOpenAttemptMs;
+	std::string blockedReason;
+	bool blockedRetryable;
+	bool integrityBlocked;
+	std::shared_ptr<ClaimLog::OwnedLog> ownedLog;
+	ClaimLog::LogIndex index;
+	unsigned long long bytes;
+	// One authoritative append at a time (no overtaking).
+	std::shared_ptr<AppendJob> append;
+	std::shared_ptr<ClaimInputsJob> claimInputs;
+	long long revalidatedClaimSeq;
+	std::shared_ptr<InboxPollJob> inboxPoll;
+	long long nextInboxPollMs;
+	std::shared_ptr<InFlightAuthorityObsJob> inFlightAuthorityObs;
+	long long nextInFlightAuthorityPollMs;
+	long long inFlightAuthorityPollSeq;
+	long long inFlightAuthorityObsStartedMs;
+	long long inFlightAuthorityInFlightSinceMs;
+	AppendPurpose purpose;
+	ClaimLog::LogRecord record;
+	std::string recordLine;
+	unsigned long long recordOffset;
+	bool appendUncertain;
+	long long nextReclassifyMs;
+	ClaimGateContext context;      ///< claim / session refusal / tombstone context
+	bool withdrawDuringClaim;      ///< withdraw arrived while the claim was persisting
+	WithdrawRequest withdrawRequest; ///< tombstone in flight for this request
+	std::string pendingResultJson; ///< receipt projected once the record is acknowledged
+	// The result this process has decided the file should hold (the intended view, set when its
+	// projection is admitted). Gate decisions use it; it is NOT evidence that the bytes reached disk
+	// (AUDIT-10 A10-03): publishedResultJson is.
+	std::string knownResultJson;
+	// Withdraw request polling.
+	std::shared_ptr<ReadFileJob> withdrawRead;
+	long long lastWithdrawPollMs;
+	/// The current intended projection (deduplication key). Only the retry scheduler re-submits it.
+	std::string lastProjectionSubmitted;
+	/// Intended projection refused admission (queue full): re-offered every tick (reserved slot).
+	std::shared_ptr<ProjectionJob> pendingProjection;
+	// ---- result projection acknowledgment and recovery (AUDIT-10 A10-03, Package 02) ----
+	/// Latest admitted projection whose outcome has not been observed yet.
+	std::shared_ptr<ProjectionJob> projectionInFlight;
+	/// Bytes a completed projection established on disk (written or already identical).
+	std::string publishedResultJson;
+	/// Failed intended projection awaiting its bounded retry (template; a fresh job is submitted).
+	std::shared_ptr<ProjectionJob> projectionRetry;
+	long long projectionNextRetryMs;
+	int projectionConsecutiveFailures;
+	bool projectionRecoveryRequired;
+	unsigned long projectionLastOsError;
+	long long projectionAttempts;      ///< completed projection jobs observed (monotonic, per directory)
+	long long projectionFailures;      ///< PROJECTION_FAILED outcomes observed (monotonic, per directory)
+	long long projectionRetries;       ///< retry submissions (monotonic, per directory)
+	std::string startupResultDecision; ///< result-file reconciliation at the last log open
+	bool stallReported;
+	ClaimLogRuntime()
+		: ready(false), nextOpenAttemptMs(0), blockedRetryable(false), integrityBlocked(false), bytes(0), revalidatedClaimSeq(0), nextInboxPollMs(0), nextInFlightAuthorityPollMs(0),
+		  inFlightAuthorityPollSeq(0), inFlightAuthorityObsStartedMs(0), inFlightAuthorityInFlightSinceMs(0), purpose(PURPOSE_NONE),
+		  recordOffset(0), appendUncertain(false), nextReclassifyMs(0), withdrawDuringClaim(false),
+		  lastWithdrawPollMs(0), projectionNextRetryMs(0), projectionConsecutiveFailures(0), projectionRecoveryRequired(false),
+		  projectionLastOsError(0), projectionAttempts(0), projectionFailures(0), projectionRetries(0), stallReported(false) {}
+};
+
+ClaimLogRuntime g_log;
+
+static Durable::CommandDirectory durableDirectory()
+{
+	return Durable::commandDirectoryFor(snapshotDirectory());
+}
+
+static long long durableEpochMillis()
+{
+	return static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+static void logDurableOnce(const std::string &key, const std::string &message)
+{
+	if (g_durable.loggedKeys.insert(key).second)
+	{
+		logCommandDiagnostic(message);
+	}
+}
+
+static std::string shortId(const std::string &commandId)
+{
+	return commandId.substr(0, 8) + "...";
+}
+
+static bool jobDone(const Worker::JobPtr &job)
+{
+	return job && job->done.load(std::memory_order_acquire);
+}
+
+// Reserve room for the result projection, inbox maintenance and status that follow a
+// durable append. Ordinary producers retry from their original state when admission fails.
+static bool submitOrdered(const Worker::JobPtr &job, bool followup = false)
+{
+	const std::size_t followupReserve = 4;
+	const std::size_t limit = followup ? Worker::QUEUE_CAPACITY - 1 : Worker::QUEUE_CAPACITY - followupReserve;
+	return Worker::pending() < limit && Worker::submit(job);
+}
+
+/// Liveness and quiescence signal (§6.3.1). Advisory: written by the worker, only when it changes.
+static void writeEngineState(
+	const std::string &state, const std::string &reason, const std::string &commandId,
+	const std::string &inboxDigest, const std::string &sessionId)
+{
+	const std::string key = state + "|" + reason + "|" + commandId + "|" + inboxDigest + "|" + sessionId + "|" +
+		g_withdraw.lastAckJson;
+	if (key == g_durable.lastEngineStateKey)
+	{
+		return;
+	}
+	const Durable::CommandDirectory d = durableDirectory();
+	if (d.dir.empty())
+	{
+		return;
+	}
+	Durable::EngineStateRecord record;
+	record.sessionId = sessionId;
+	record.commandId = commandId;
+	record.inboxSha256 = inboxDigest;
+	record.state = state;
+	record.reason = reason;
+	record.withdrawAckJson = g_withdraw.lastAckJson; // kept in every write until the next request
+	record.updatedAt = Durable::nowIsoUtc();
+	std::shared_ptr<AdvisoryWriteJob> job(new AdvisoryWriteJob());
+	job->path = d.engineStatePath;
+	job->content = Durable::serializeEngineState(Durable::currentEngineProcessIdentity(), record);
+	if (submitOrdered(job, true))
+	{
+		g_durable.lastEngineStateKey = key;
+	}
+}
+
+static std::string insertTopLevelStringField(const std::string &json, const std::string &key, const std::string &value)
+{
+	const std::string::size_type open = json.find('{');
+	if (open == std::string::npos)
+	{
+		return json;
+	}
+	return json.substr(0, open + 1) + "\n  \"" + key + "\": \"" + value + "\"," + json.substr(open + 1);
+}
+
+static void clearDurableClaim()
+{
+	std::set<std::string> withheld = std::move(g_durable.withheldIds);
+	const std::string key = g_durable.lastEngineStateKey;
+	std::set<std::string> logged = std::move(g_durable.loggedKeys);
+	g_durable = DurableClaimState();
+	g_durable.withheldIds = std::move(withheld);
+	g_durable.lastEngineStateKey = key;
+	g_durable.loggedKeys = std::move(logged);
+}
+
+// ---- result projection acknowledgment and recovery (AUDIT-10 A10-03, Package 02) ---------------
+//
+// The result file is an advisory projection of the authoritative outcome (the witnessed log receipt
+// for claimed commands; the runtime's own decision for claim-free rejections and EXECUTING). Five
+// states are kept apart:
+//   1. outcome known          the runtime decided the result (claim-free) or the log acknowledged it;
+//   2. receipt acknowledged   claimed commands only: the terminal record is witnessed (§19.3 step 5);
+//   3. projection submitted   lastProjectionSubmitted / knownResultJson (intended view);
+//   4. projection published   publishedResultJson, set only from a completed job's outcome;
+//   5. projection failed      projectionRetry (bounded retry) or projectionRecoveryRequired.
+// Submission is never treated as publication. At most one intended projection exists; a newer one
+// supersedes any older retry, so an older result can never be re-written over a newer one (the FIFO
+// worker additionally orders admitted jobs). A retry re-writes the same bytes: it never re-runs a
+// handler and never touches game state.
+static const long long PROJECTION_RETRY_BASE_MS = 250;
+static const long long PROJECTION_RETRY_CAP_MS = 4000;
+/// Failed attempts of one intended result before it becomes recovery-required (no further automatic
+/// retries in this process; worst case about 24 s of retries). Recovery then comes from a newer
+/// result, restart reconciliation (serviceClaimLogOpen) or the withdraw service's log receipt.
+static const int PROJECTION_MAX_CONSECUTIVE_FAILURES = 10;
+
+static long long projectionRetryDelayMs(int consecutiveFailures)
+{
+	long long delay = PROJECTION_RETRY_BASE_MS;
+	for (int i = 1; i < consecutiveFailures && delay < PROJECTION_RETRY_CAP_MS; ++i)
+	{
+		delay *= 2;
+	}
+	return delay < PROJECTION_RETRY_CAP_MS ? delay : PROJECTION_RETRY_CAP_MS;
+}
+
+static std::shared_ptr<ProjectionJob> cloneProjectionJob(const ProjectionJob &from)
+{
+	std::shared_ptr<ProjectionJob> job(new ProjectionJob());
+	job->dir = from.dir;
+	job->path = from.path;
+	job->json = from.json;
+	job->protectedId = from.protectedId;
+	job->protectedDigest = from.protectedDigest;
+	return job;
+}
+
+static void submitProjection(const std::string &resultPath, const std::string &json, const std::string &protectedId,
+	const std::string &protectedDigest)
+{
+	if (json == g_log.lastProjectionSubmitted)
+	{
+		return; // already the intended projection: its outcome (and any retry) is tracked
+	}
+	std::shared_ptr<ProjectionJob> job(new ProjectionJob());
+	job->dir = g_log.dir;
+	job->path = resultPath;
+	job->json = json;
+	job->protectedId = protectedId;
+	job->protectedDigest = protectedDigest;
+	// A newer intended result supersedes an older retry, recovery-required state or unadmitted job.
+	g_log.lastProjectionSubmitted = json;
+	g_log.projectionRetry.reset();
+	g_log.projectionConsecutiveFailures = 0;
+	g_log.projectionRecoveryRequired = false;
+	g_log.pendingProjection.reset();
+	if (submitOrdered(job, true))
+	{
+		g_log.knownResultJson = json;
+		g_log.projectionInFlight = job;
+	}
+	else
+	{
+		g_log.pendingProjection = job; // reserved slot: re-offered each tick by serviceClaimLog
+	}
+}
+
+static std::string projectionStatusOf(const std::string &json, std::string *commandId, std::string *digest)
+{
+	const Durable::ResultEvidence e = Durable::readResultEvidence(json);
+	*commandId = e.parsed ? e.commandId : std::string();
+	*digest = e.parsed ? e.inboxSha256 : std::string();
+	return e.parsed ? e.status : std::string();
+}
+
+/// Reports a projection condition in the engine state only while no command owns the slot (the
+/// slot's own state takes precedence). `idle` keeps Node's delivery and quiescence rules unchanged;
+/// the reason carries the condition.
+static void reportProjectionCondition(const std::string &reason, const std::string &json, const std::string &sessionId)
+{
+	if (g_durable.claimActive || g_active.inFlight || g_log.append || g_log.appendUncertain)
+	{
+		return;
+	}
+	std::string id;
+	std::string digest;
+	projectionStatusOf(json, &id, &digest);
+	writeEngineState("idle", reason, id, digest, sessionId);
+}
+
+/// Game thread, each serviceClaimLog: observes completed projection jobs and runs the bounded retry.
+static void serviceResultProjection(const std::string &sessionId)
+{
+	if (jobDone(g_log.projectionInFlight))
+	{
+		const std::shared_ptr<ProjectionJob> job = g_log.projectionInFlight;
+		g_log.projectionInFlight.reset();
+		++g_log.projectionAttempts;
+		const bool current = job->dir == g_log.dir && job->json == g_log.lastProjectionSubmitted;
+		std::string id;
+		std::string digest;
+		const std::string status = projectionStatusOf(job->json, &id, &digest);
+		switch (job->outcome)
+		{
+		case ClaimLog::PROJECTION_WRITTEN:
+		case ClaimLog::PROJECTION_IDENTICAL:
+			g_log.publishedResultJson = job->json;
+			if (current && g_log.projectionConsecutiveFailures > 0)
+			{
+				logCommandDiagnostic("result projection recovered after " +
+					std::to_string(g_log.projectionConsecutiveFailures) + " failed attempt(s) command_id=" + shortId(id) +
+					" status=" + status);
+				reportProjectionCondition("result_projection_recovered", job->json, sessionId);
+			}
+			if (current)
+			{
+				g_log.projectionConsecutiveFailures = 0;
+				g_log.projectionRetry.reset();
+				g_log.projectionRecoveryRequired = false;
+			}
+			break;
+		case ClaimLog::PROJECTION_REFUSED_RECEIPT:
+			// The file already holds the verified terminal for this id and digest; it takes precedence
+			// over the (advisory) bytes this job carried. Settled: nothing to retry.
+			if (current)
+			{
+				g_log.projectionConsecutiveFailures = 0;
+				g_log.projectionRetry.reset();
+				g_log.projectionRecoveryRequired = false;
+			}
+			break;
+		case ClaimLog::PROJECTION_FAILED:
+		default:
+			++g_log.projectionFailures;
+			g_log.projectionLastOsError = job->osError;
+			if (!current)
+			{
+				break; // superseded by a newer intended result (or another directory): never retried
+			}
+			++g_log.projectionConsecutiveFailures;
+			if (g_log.projectionConsecutiveFailures >= PROJECTION_MAX_CONSECUTIVE_FAILURES)
+			{
+				g_log.projectionRetry.reset();
+				g_log.projectionRecoveryRequired = true;
+				logCommandDiagnostic("result projection failed " + std::to_string(g_log.projectionConsecutiveFailures) +
+					" times (os_error=" + std::to_string(job->osError) + "); recovery required, no further automatic retries command_id=" +
+					shortId(id) + " status=" + status);
+				reportProjectionCondition("result_projection_recovery_required", job->json, sessionId);
+			}
+			else
+			{
+				g_log.projectionRetry = job;
+				g_log.projectionNextRetryMs = Worker::monotonicMs() + projectionRetryDelayMs(g_log.projectionConsecutiveFailures);
+				logCommandDiagnostic("result projection failed (os_error=" + std::to_string(job->osError) + ", attempt " +
+					std::to_string(g_log.projectionConsecutiveFailures) + "/" + std::to_string(PROJECTION_MAX_CONSECUTIVE_FAILURES) +
+					"); retrying command_id=" + shortId(id) + " status=" + status);
+				reportProjectionCondition("result_projection_retrying", job->json, sessionId);
+			}
+			break;
+		}
+	}
+	if (g_log.projectionRetry && !g_log.projectionInFlight && !g_log.pendingProjection &&
+	    Worker::monotonicMs() >= g_log.projectionNextRetryMs)
+	{
+		if (g_log.projectionRetry->dir != g_log.dir || g_log.projectionRetry->json != g_log.lastProjectionSubmitted)
+		{
+			g_log.projectionRetry.reset(); // fenced: superseded or another directory
+			return;
+		}
+		const std::shared_ptr<ProjectionJob> retry = cloneProjectionJob(*g_log.projectionRetry);
+		if (submitOrdered(retry, true))
+		{
+			++g_log.projectionRetries;
+			g_log.projectionInFlight = retry;
+			g_log.projectionRetry.reset();
+		}
+		else
+		{
+			// Queue full: one held retry, re-offered after the base delay (no backlog, no tight loop).
+			g_log.projectionNextRetryMs = Worker::monotonicMs() + PROJECTION_RETRY_BASE_MS;
+		}
+	}
+}
+
+static void submitInboxQuarantine(const std::string &commandId, const std::string &digest, const char *prefix)
+{
+	const Durable::CommandDirectory d = durableDirectory();
+	std::shared_ptr<InboxQuarantineJob> job(new InboxQuarantineJob());
+	job->commandPath = d.commandPath;
+	job->backupsDir = d.backupsDir;
+	job->prefix = prefix;
+	job->commandId = commandId;
+	job->digest = digest;
+	submitOrdered(job, true);
+	g_inboxCachedMtime = 0;
+}
+
+/// Validates the record against the index, then submits its append. Returns false (nothing
+/// submitted) when the record is inconsistent with the log or another append is in flight.
+static bool submitAppend(AppendPurpose purpose, ClaimLog::LogRecord record, bool evidenceCheck)
+{
+	if (!g_log.ready || g_log.append || g_log.appendUncertain || g_log.pendingProjection)
+	{
+		return false;
+	}
+	record.seq = g_log.index.lastSeq + 1;
+	record.logInstance = g_log.index.instance;
+	std::string reason;
+	if (!ClaimLog::validateNextRecord(g_log.index, record, &reason))
+	{
+		logDurableOnce("append-invalid:" + reason + ":" + record.id,
+			"claim log record refused before writing (" + reason + ") command_id=" + shortId(record.id));
+		return false;
+	}
+	const Durable::CommandDirectory d = durableDirectory();
+	std::shared_ptr<AppendJob> job(new AppendJob());
+	job->ownedLog = g_log.ownedLog;
+	job->offset = g_log.bytes;
+	job->line = ClaimLog::frameRecordLine(ClaimLog::serializeRecordJson(record));
+	if (evidenceCheck)
+	{
+		job->evidenceBackupsDir = d.backupsDir;
+		job->evidenceId = record.id;
+	}
+	if (!submitOrdered(job))
+	{
+		return false;
+	}
+	g_log.purpose = purpose;
+	g_log.record = record;
+	g_log.recordLine = job->line;
+	g_log.recordOffset = job->offset;
+	g_log.append = job;
+	return true;
+}
+
+static void serviceAuthoritativeAppend();
+
+/// Every result write goes through here. A terminal for the active claim becomes an authoritative
+/// log record first; the result file is only ever a projection of acknowledged records.
+enum TerminalSnapshotResolution
+{
+	TERMINAL_SNAPSHOT_READY,  ///< no claim to check, or its export is published: the json is final
+	TERMINAL_SNAPSHOT_WAIT    ///< its export is still pending on the worker
+};
+
+/// Field line the result builders emit for a non-empty digest.
+static std::string snapshotFieldLine(const std::string &digest)
+{
+	return "  \"snapshot_sha256\": \"" + digest + "\",\n";
+}
+
+/**
+ * AUDIT-10 A10-04. A terminal may name a post-effect snapshot digest only when that snapshot was
+ * published. When the export was refused admission or its write failed, the digest is removed and
+ * `snapshot_publication: "unavailable"` with `snapshot_unavailable_reason` is added instead: the
+ * command outcome stays as it is (the effect happened; the receipt records it), only the snapshot
+ * reference is withdrawn. Nothing is retried and no command is repeated to obtain a snapshot.
+ * `wait_allowed` false (claim-free terminals, which cannot be pinned) treats a pending export as
+ * unavailable rather than claiming it.
+ */
+static TerminalSnapshotResolution resolveTerminalSnapshotClaim(std::string *json, bool waitAllowed)
+{
+	if (!g_terminalSnapshotClaim.requested)
+	{
+		return TERMINAL_SNAPSHOT_READY;
+	}
+	const CompanionSnapshot::ExportPublication publication =
+		CompanionSnapshot::exportPublication(g_terminalSnapshotClaim.attempt);
+	if (publication == CompanionSnapshot::EXPORT_NOT_PREPARED)
+	{
+		*json = insertTopLevelStringField(*json, "snapshot_unavailable_reason", "export_preparation_refused");
+		*json = insertTopLevelStringField(*json, "snapshot_publication", "unavailable");
+		g_terminalSnapshotClaim = TerminalSnapshotClaim();
+		return TERMINAL_SNAPSHOT_READY;
+	}
+	const std::string line = snapshotFieldLine(g_terminalSnapshotClaim.digest);
+	const std::string::size_type at = json->find(line);
+	if (at == std::string::npos)
+	{
+		return TERMINAL_SNAPSHOT_READY; // this result does not name the tracked export
+	}
+	if (publication == CompanionSnapshot::EXPORT_PENDING && waitAllowed)
+	{
+		return TERMINAL_SNAPSHOT_WAIT;
+	}
+	if (publication != CompanionSnapshot::EXPORT_PUBLISHED)
+	{
+		const char *reason = publication == CompanionSnapshot::EXPORT_PENDING ? "export_unconfirmed"
+			: publication == CompanionSnapshot::EXPORT_ADMISSION_REFUSED ? "export_admission_refused"
+			: "export_write_failed";
+		json->replace(at, line.size(), std::string());
+		*json = insertTopLevelStringField(*json, "snapshot_unavailable_reason", reason);
+		*json = insertTopLevelStringField(*json, "snapshot_publication", "unavailable");
+		logCommandDiagnostic(std::string("terminal snapshot unavailable (") + reason + "): digest " +
+			g_terminalSnapshotClaim.digest.substr(0, 12) + "... withdrawn from the result");
+	}
+	g_terminalSnapshotClaim = TerminalSnapshotClaim();
+	return TERMINAL_SNAPSHOT_READY;
+}
+
+static void submitClaimTerminal(const std::string &json);
+
+static void writeResultFile(const std::string &resultPath, const std::string &json)
+{
+	const Durable::ResultEvidence e = Durable::readResultEvidence(json);
+	const bool terminal = e.parsed && Durable::isTerminalResultStatus(e.status);
+	std::string out = terminal ? Durable::withVerifiedCertainty(json) : json;
+	if (terminal && g_durable.claimActive && e.commandId == g_durable.commandId &&
+	    (e.inboxSha256 == g_durable.inboxDigest || e.inboxSha256.empty()))
+	{
+		submitClaimTerminal(out);
+		return;
+	}
+	if (terminal)
+	{
+		resolveTerminalSnapshotClaim(&out, false); // claim-free terminal: cannot wait (A10-04)
+	}
+	if (terminal && g_log.ready)
+	{
+		const ClaimLog::TerminalReceipt *receipt = g_log.index.receiptFor(e.commandId);
+		if (receipt != 0 && receipt->inboxSha256 == e.inboxSha256 && receipt->resultJson != out)
+		{
+			logDurableOnce("receipt:" + e.commandId + ":" + e.status,
+				"receipt preserved: refused to replace the verified result of command_id=" + shortId(e.commandId) +
+				" with status " + e.status);
+			return;
+		}
+	}
+	submitProjection(resultPath, out, e.parsed ? e.commandId : std::string(), e.parsed ? e.inboxSha256 : std::string());
+}
+
+static void submitClaimTerminal(const std::string &jsonIn)
+{
+	std::string json = jsonIn;
+	if (resolveTerminalSnapshotClaim(&json, true) == TERMINAL_SNAPSHOT_WAIT)
+	{
+		// Held like a pinned terminal (no new claim, withdraw answers `persisting`), re-offered each
+		// tick by serviceDurableCommandState until the export's outcome is observed. No game-thread wait.
+		g_durable.terminalPending = true;
+		g_durable.pinned = true;
+		g_durable.pinnedJson = jsonIn;
+		g_durable.nextPinnedRetryMs = 0;
+		writeEngineState("terminal_pinned", "terminal_waiting_for_snapshot", g_durable.commandId, g_durable.inboxDigest, g_durable.sessionId);
+		return;
+	}
+	if (g_durable.terminalPending && g_durable.pinnedJson == json && (g_log.append || g_log.appendUncertain))
+	{
+		return; // this terminal is already persisting
+	}
+	g_durable.terminalPending = true;
+	g_durable.pinnedJson = json;
+	ClaimLog::LogRecord r;
+	r.kind = "terminal";
+	r.id = g_durable.commandId;
+	r.inboxSha256 = g_durable.inboxDigest;
+	const Durable::ResultEvidence e = Durable::readResultEvidence(json);
+	r.status = e.status;
+	r.certainty = json.find("\"EXECUTION_OUTCOME_UNCERTAIN\"") != std::string::npos ? "uncertain" : "verified";
+	r.resultJson = json;
+	r.resultSha256 = Durable::sha256HexOf(json);
+	r.at = Durable::nowIsoUtc();
+	if (!submitAppend(PURPOSE_TERMINAL, r, false))
+	{
+		// Another append is in flight (or the log is blocked): retried by serviceDurableCommandState.
+		g_durable.pinned = true;
+		writeEngineState("terminal_pinned", "terminal_waiting_for_log", g_durable.commandId, g_durable.inboxDigest, g_durable.sessionId);
+		return;
+	}
+	g_durable.pinned = false;
+	writeEngineState("receipt_pending", "terminal_persisting", g_durable.commandId, g_durable.inboxDigest, g_durable.sessionId);
+	serviceAuthoritativeAppend();
+}
+
+static std::string buildRejectedJson(const ClaimGateContext &c, const std::string &code, const std::string &publicReason,
+	const char *durability)
+{
+	CompanionCommandCore::MoveCommandParsed t = {};
+	t.commandId = c.commandId;
+	t.commandType = c.commandType;
+	t.sessionId = c.commandSessionId;
+	t.turn = c.turn;
+	std::string json = buildMoveResultJson(t, CompanionCommandCore::CMD_REJECTED, publicReason,
+		Position(0, 0, 0), Position(0, 0, 0), 0, false, false, std::string(), c.inboxDigest);
+	json = applyResultJsonExtensions(json, CompanionCommandCore::CMD_REJECTED, code, 0);
+	json = insertTopLevelStringField(json, "rejection_durability", durability);
+	return Durable::withVerifiedCertainty(json);
+}
+
+static void rejectUnclaimedGeneric(
+	const ClaimGateContext &c, const std::string &code, const std::string &publicReason, const char *durability)
+{
+	writeResultFile(c.resultPath, buildRejectedJson(c, code, publicReason, durability));
+	logRejectOnce(c.commandId, code);
+}
+
+/// An acknowledged claim that was never handed to its handler: nothing executed, the id stays
+/// consumed, and the terminal says so with certainty (§19.3).
+static void releaseClaimNotExecuted(const std::string &why)
+{
+	if (!g_durable.claimActive || g_durable.handed || g_durable.terminalPending)
+	{
+		return;
+	}
+	logDurableOnce("release:" + g_durable.commandId + ":" + why,
+		"claim released without execution (" + why + ") command_id=" + shortId(g_durable.commandId));
+	ClaimGateContext c;
+	c.commandId = g_durable.commandId;
+	c.inboxDigest = g_durable.inboxDigest;
+	c.commandSessionId = g_durable.sessionId;
+	c.commandType = g_durable.commandType;
+	c.turn = g_durable.turn;
+	c.resultPath = g_durable.resultPath;
+	const bool unverified = why == "claim_unverified";
+	submitClaimTerminal(buildRejectedJson(c, unverified ? "CLAIM_UNVERIFIED" : "CLAIM_RELEASED_NOT_EXECUTED",
+		unverified ? "The order could not be recorded reliably and was not carried out."
+			: "The order was recorded but not carried out (" + why + ").",
+		"consumed"));
+}
+
+static std::string withdrawDispositionForReceipt(const std::string &receipt)
+{
+	if (receipt.find("\"WITHDRAWN_BEFORE_EXECUTION\"") != std::string::npos)
+	{
+		return "not_executed_tombstoned";
+	}
+	return receipt.find("\"EXECUTION_OUTCOME_UNCERTAIN\"") != std::string::npos ? "terminal_uncertain" : "terminal";
+}
+
+static void writeWithdrawAck(const WithdrawRequest &r, const std::string &disposition, const std::string &receiptJson,
+	const std::string &state);
+
+static void onAppendAcknowledged()
+{
+	const AppendPurpose purpose = g_log.purpose;
+	const ClaimLog::LogRecord record = g_log.record;
+	std::string reason;
+	if (!ClaimLog::applyRecord(&g_log.index, record, &reason))
+	{
+		// Validated before writing; a mismatch now means the log changed under this process.
+		g_log.ready = false;
+		g_log.integrityBlocked = true;
+		g_log.blockedReason = "log_index_diverged";
+		g_log.blockedRetryable = false;
+		writeEngineState("recovery_required", "log_index_diverged", record.id, record.inboxSha256, g_durable.sessionId);
+		return;
+	}
+	g_log.bytes = g_log.recordOffset + g_log.recordLine.size();
+	g_log.purpose = PURPOSE_NONE;
+	switch (purpose)
+	{
+	case PURPOSE_CLAIM:
+	{
+		const ClaimGateContext &c = g_log.context;
+		clearDurableClaim();
+		g_durable.claimActive = true;
+		g_durable.commandId = c.commandId;
+		g_durable.inboxDigest = c.inboxDigest;
+		g_durable.sessionId = c.commandSessionId;
+		g_durable.commandType = c.commandType;
+		g_durable.turn = c.turn;
+		g_durable.liveSessionId = c.liveSessionId;
+		g_durable.battleGeneration = c.battleGeneration;
+		g_durable.resultPath = c.resultPath;
+		g_durable.claimSeq = record.seq;
+		g_terminalSnapshotClaim = TerminalSnapshotClaim(); // a new command never inherits an older export
+		g_log.claimInputs.reset();
+		g_log.revalidatedClaimSeq = 0;
+		g_inboxCachedMtime = 0; // the handler re-reads the inbox and takes the claim
+		COMPANION_FAULT_KILL("kill_after_claim_ack");
+		if (g_durable.withheldIds.count(c.commandId) != 0)
+		{
+			releaseClaimNotExecuted("claim_unverified");
+		}
+		else if (g_log.withdrawDuringClaim)
+		{
+			releaseClaimNotExecuted("withdrawn_during_claim_persistence");
+		}
+		else
+		{
+			writeEngineState("claim_acknowledged", "claim_acquired", c.commandId, c.inboxDigest, c.liveSessionId);
+		}
+		g_log.withdrawDuringClaim = false;
+		return;
+	}
+	case PURPOSE_TERMINAL:
+	{
+		const std::string resultPath = g_durable.resultPath.empty() ? durableDirectory().resultPath : g_durable.resultPath;
+		submitProjection(resultPath, record.resultJson, record.id, record.inboxSha256);
+		submitInboxQuarantine(record.id, record.inboxSha256, "consumed-");
+		const std::string phase = record.certainty == "uncertain" ? "terminal_uncertain_promoted" : "terminal_promoted";
+		const std::string sessionId = g_durable.sessionId;
+		clearDurableClaim();
+		writeEngineState("idle", phase, record.id, record.inboxSha256, sessionId);
+		return;
+	}
+	case PURPOSE_TOMBSTONE:
+	{
+		const Durable::CommandDirectory d = durableDirectory();
+		submitInboxQuarantine(record.id, record.inboxSha256, "withdrawn-");
+		submitProjection(d.resultPath, record.resultJson, record.id, record.inboxSha256);
+		COMPANION_FAULT_KILL("kill_after_withdraw_tombstone");
+		writeWithdrawAck(g_log.withdrawRequest, "not_executed_tombstoned", record.resultJson, "tombstoned_not_executed");
+		return;
+	}
+	case PURPOSE_SESSION_REJECTION:
+	{
+		const ClaimGateContext &c = g_log.context;
+		submitInboxQuarantine(c.commandId, c.inboxDigest, "foreign-session-");
+		writeResultFile(c.resultPath, g_log.pendingResultJson);
+		logRejectOnce(c.commandId, "STALE_SESSION");
+		return;
+	}
+	case PURPOSE_NONE:
+	default:
+		return;
+	}
+}
+
+static void onAppendNotWritten(bool uncertain)
+{
+	const AppendPurpose purpose = g_log.purpose;
+	const ClaimLog::LogRecord &record = g_log.record;
+	switch (purpose)
+	{
+	case PURPOSE_CLAIM:
+		if (uncertain)
+		{
+			g_durable.withheldIds.insert(record.id);
+			writeEngineState("claim_uncertain", "claim_write_uncertain", record.id, record.inboxSha256, g_log.context.liveSessionId);
+		}
+		else
+		{
+			// Non-terminal (§6.3.3): no effect, no result; retried while the inbox remains.
+			g_inboxCachedMtime = 0;
+			writeEngineState("deferred_storage", "claim_write_failed", record.id, record.inboxSha256, g_log.context.liveSessionId);
+		}
+		break;
+	case PURPOSE_TERMINAL:
+		g_durable.pinned = true;
+		g_durable.nextPinnedRetryMs = Worker::monotonicMs() + 250;
+		writeEngineState("terminal_pinned", uncertain ? "terminal_append_uncertain" : "terminal_append_failed",
+			record.id, record.inboxSha256, g_durable.sessionId);
+		break;
+	case PURPOSE_TOMBSTONE:
+		if (uncertain)
+		{
+			g_durable.withheldIds.insert(record.id);
+			writeWithdrawAck(g_log.withdrawRequest, "persisting", std::string(), "persisting");
+		}
+		else
+		{
+			writeWithdrawAck(g_log.withdrawRequest, "withdraw_blocked_storage", std::string(), "deferred_storage");
+		}
+		break;
+	case PURPOSE_SESSION_REJECTION:
+		g_inboxCachedMtime = 0;
+		writeEngineState("deferred_storage", "session_rejection_write_failed", record.id, record.inboxSha256, g_log.context.liveSessionId);
+		break;
+	case PURPOSE_NONE:
+	default:
+		break;
+	}
+	if (!uncertain)
+	{
+		g_log.purpose = PURPOSE_NONE;
+	}
+}
+
+static void serviceAuthoritativeAppend()
+{
+	if (g_log.appendUncertain && !g_log.append && Worker::monotonicMs() >= g_log.nextReclassifyMs)
+	{
+		std::shared_ptr<AppendJob> job(new AppendJob());
+		job->ownedLog = g_log.ownedLog;
+		job->offset = g_log.recordOffset;
+		job->line = g_log.recordLine;
+		job->reclassify = true;
+		if (submitOrdered(job))
+		{
+			g_log.append = job;
+		}
+	}
+	if (!jobDone(g_log.append))
+	{
+		return;
+	}
+	const std::shared_ptr<AppendJob> job = g_log.append;
+	g_log.append.reset();
+	if (job->evidenceFound)
+	{
+		// §18.4.1: evidence that this id already ran, without a claim. Never executed.
+		const ClaimLog::LogRecord &r = g_log.record;
+		g_log.purpose = PURPOSE_NONE;
+		g_durable.withheldIds.insert(r.id);
+		logDurableOnce("evidence:" + r.id,
+			"execution evidence without a claim; command will not execute command_id=" + shortId(r.id));
+		writeEngineState("recovery_required", "execution_evidence_without_claim", r.id, r.inboxSha256, g_log.context.liveSessionId);
+		return;
+	}
+	switch (job->outcome)
+	{
+	case ClaimLog::APPEND_ACKNOWLEDGED:
+		g_log.appendUncertain = false;
+		onAppendAcknowledged();
+		return;
+	case ClaimLog::APPEND_RECOVERY_REQUIRED:
+		g_log.ready = false;
+		g_log.integrityBlocked = true;
+		g_log.blockedRetryable = false;
+		g_log.blockedReason = "log_authority_uncertain";
+		g_log.appendUncertain = false;
+		writeEngineState("recovery_required", g_log.blockedReason, g_log.record.id,
+			g_log.record.inboxSha256, g_log.context.liveSessionId);
+		return;
+	case ClaimLog::APPEND_UNCERTAIN:
+		if (!g_log.appendUncertain)
+		{
+			g_log.appendUncertain = true;
+			onAppendNotWritten(true);
+		}
+		g_log.nextReclassifyMs = Worker::monotonicMs() + 1000;
+		return;
+	case ClaimLog::APPEND_FAILED:
+	default:
+		if (g_log.appendUncertain && g_log.purpose == PURPOSE_CLAIM)
+		{
+			// The uncertain claim is verified absent: still never executed in this process.
+			g_log.appendUncertain = false;
+			g_log.purpose = PURPOSE_NONE;
+			writeEngineState("deferred_until_restart", "claim_uncertain_not_applied", g_log.record.id,
+				g_log.record.inboxSha256, g_log.context.liveSessionId);
+			return;
+		}
+		g_log.appendUncertain = false;
+		onAppendNotWritten(false);
+		return;
+	}
+}
+
+static void resetClaimLogRuntime()
+{
+	g_log = ClaimLogRuntime();
+}
+
+static bool resultBytesStructurallyComplete(const std::string &json)
+{
+	std::string::size_type first = json.find_first_not_of(" \t\r\n");
+	std::string::size_type last = json.find_last_not_of(" \t\r\n");
+	return first != std::string::npos && json[first] == '{' && json[last] == '}';
+}
+
+/**
+ * Startup result-file reconciliation (AUDIT-10 A10-03). The latest receipt-bearing record (the last
+ * claim's terminal or a tombstone) is re-projected only when the file is missing, malformed, the
+ * matching advisory EXECUTING, a non-terminal for the same command, or an older command's result.
+ * A newer or unordered result (a claim-free rejection or session refusal written after the receipt,
+ * which the log cannot order) and any identity conflict are preserved and reported: the receipt stays
+ * authoritative in the log and the withdraw service answers from it. Never re-runs a handler.
+ * Returns the decision token recorded for diagnostics and tests.
+ */
+static std::string reconcileResultFileAtOpen(const OpenLogJob &job)
+{
+	const ClaimLog::LastClaimView &last = g_log.index.lastClaim;
+	const ClaimLog::TerminalReceipt *receipt = last.present ? g_log.index.receiptFor(last.commandId) : 0;
+	if (receipt == 0)
+	{
+		return last.present ? "no_receipt_for_last_claim" : "no_receipt";
+	}
+	std::string decision;
+	bool project = false;
+	if (!job.resultPresent)
+	{
+		decision = "missing_reprojected";
+		project = true;
+	}
+	else
+	{
+		const Durable::ResultEvidence disk = Durable::readResultEvidence(job.resultJson);
+		if (!disk.parsed || disk.commandId.empty() || !resultBytesStructurallyComplete(job.resultJson))
+		{
+			decision = "malformed_reprojected";
+			project = true;
+		}
+		else if (disk.commandId == last.commandId)
+		{
+			if (disk.inboxSha256 != receipt->inboxSha256)
+			{
+				decision = "identity_conflict_preserved";
+			}
+			else if (job.resultJson == receipt->resultJson)
+			{
+				decision = "matching_receipt";
+			}
+			else if (!Durable::isTerminalResultStatus(disk.status))
+			{
+				decision = disk.status == "EXECUTING" ? "matching_executing_reprojected" : "matching_nonterminal_reprojected";
+				project = true;
+			}
+			else
+			{
+				decision = "matching_terminal_differs_preserved"; // receipt precedence (projectResultFile)
+			}
+		}
+		else
+		{
+			const ClaimLog::TerminalReceipt *diskReceipt = g_log.index.receiptFor(disk.commandId);
+			if (diskReceipt != 0 && diskReceipt->seq < receipt->seq)
+			{
+				decision = "older_result_reprojected";
+				project = true;
+			}
+			else if (diskReceipt == 0 && g_log.index.importedFromJournal.count(disk.commandId) != 0)
+			{
+				decision = "older_imported_result_reprojected"; // imported history precedes every log record
+				project = true;
+			}
+			else if (diskReceipt != 0)
+			{
+				decision = "newer_result_preserved";
+			}
+			else
+			{
+				decision = "unordered_result_preserved";
+			}
+		}
+	}
+	if (project)
+	{
+		submitProjection(job.dir.resultPath, receipt->resultJson, last.commandId, receipt->inboxSha256);
+	}
+	if (decision != "matching_receipt")
+	{
+		logDurableOnce("startup-result:" + decision + ":" + last.commandId,
+			"result file at startup: " + decision + " (last receipt command_id=" + shortId(last.commandId) + ")");
+	}
+	return decision;
+}
+
+static void serviceClaimLogOpen(const std::string &sessionId)
+{
+	const std::string dir = snapshotDirectory();
+	if (dir.empty())
+	{
+		return;
+	}
+	if (g_log.dir != dir)
+	{
+		if (!g_log.dir.empty() && (g_log.append || g_log.openJob))
+		{
+			return; // finish the old directory's work first
+		}
+		resetClaimLogRuntime();
+		g_log.dir = dir;
+	}
+	if (g_log.ready || g_log.integrityBlocked)
+	{
+		return;
+	}
+	if (!g_log.openJob && Worker::monotonicMs() >= g_log.nextOpenAttemptMs)
+	{
+		std::shared_ptr<OpenLogJob> job(new OpenLogJob());
+		job->dir = durableDirectory();
+		job->nowIso = Durable::nowIsoUtc();
+		job->instance = Durable::newJournalInstanceId();
+		if (submitOrdered(job))
+		{
+			g_log.openJob = job;
+		}
+	}
+	if (!jobDone(g_log.openJob))
+	{
+		return;
+	}
+	const std::shared_ptr<OpenLogJob> job = g_log.openJob;
+	g_log.openJob.reset();
+	if (job->outcome.ready)
+	{
+		g_log.ready = true;
+		g_log.ownedLog = job->outcome.ownedLog;
+		g_log.index = std::move(job->outcome.load.index);
+		g_log.bytes = job->outcome.load.validBytes;
+		g_log.blockedReason.clear();
+		g_log.knownResultJson = job->resultPresent ? job->resultJson : std::string();
+		g_log.publishedResultJson = g_log.knownResultJson; // read from disk by the open job
+		g_log.startupResultDecision = reconcileResultFileAtOpen(*job);
+		logDurableOnce(std::string("log-open:") + ClaimLog::startupDecisionToken(job->outcome.decision) + ":" + dir,
+			std::string("command claim log ready (") + ClaimLog::startupDecisionToken(job->outcome.decision) + ", " +
+			job->outcome.reason + ")");
+		return;
+	}
+	g_log.knownResultJson = job->resultPresent ? job->resultJson : std::string();
+	g_log.blockedReason = job->outcome.reason;
+	g_log.blockedRetryable = job->outcome.retryable;
+	g_log.integrityBlocked = !job->outcome.retryable;
+	g_log.nextOpenAttemptMs = Worker::monotonicMs() + (job->outcome.retryable ? 1000 : 5000);
+	logDurableOnce("log-blocked:" + job->outcome.reason,
+		"command claim log " + std::string(job->outcome.retryable ? "unavailable" : "integrity: recovery required") +
+		" (" + job->outcome.reason + "); no command will execute");
+	writeEngineState(job->outcome.retryable ? "deferred_storage" : "recovery_required", job->outcome.reason,
+		std::string(), std::string(), sessionId);
+}
+
+/// Worker bookkeeping each tick and each Geoscape/Basescape frame.
+static void serviceClaimLog(const std::string &sessionId)
+{
+	serviceClaimLogOpen(sessionId);
+	if (g_log.pendingProjection && submitOrdered(g_log.pendingProjection, true))
+	{
+		g_log.knownResultJson = g_log.pendingProjection->json;
+		g_log.lastProjectionSubmitted = g_log.pendingProjection->json;
+		g_log.projectionInFlight = g_log.pendingProjection;
+		g_log.pendingProjection.reset();
+	}
+	serviceResultProjection(sessionId);
+	if (g_log.ready)
+	{
+		serviceAuthoritativeAppend();
+	}
+	if (!g_log.integrityBlocked && Worker::stalled())
+	{
+		if (!g_log.stallReported)
+		{
+			g_log.stallReported = true;
+			logDurableOnce("worker-stall", "persistence worker stalled (storage not responding)");
+			writeEngineState("persisting_stalled", "storage_not_responding", g_durable.commandId, g_durable.inboxDigest, sessionId);
+		}
+	}
+	else
+	{
+		g_log.stallReported = false;
+	}
+}
+
+static bool claimContextMatches(const ClaimGateContext &c)
+{
+	return c.commandId == g_durable.commandId && c.inboxDigest == g_durable.inboxDigest &&
+		c.commandSessionId == g_durable.sessionId && c.turn == g_durable.turn &&
+		c.liveSessionId == g_durable.liveSessionId && c.battleInitialized &&
+		c.battleGeneration == g_durable.battleGeneration;
+}
+
+static void submitResolutionTerminal(const std::string &json)
+{
+	submitClaimTerminal(json);
+}
+
+/// §6.3.7: an unresolved claim this process does not own is resolved from the log alone.
+static void resolveUnresolvedClaim(const std::string &resultPath, const std::string &liveSessionId)
+{
+	if (!g_log.ready || g_log.append || g_log.appendUncertain || g_log.pendingProjection)
+	{
+		return;
+	}
+	const ClaimLog::LastClaimView &c = g_log.index.lastClaim;
+	if (!c.present || !Durable::isUnresolvedClaimPhase(c.phase))
+	{
+		return;
+	}
+	if (g_durable.claimActive && g_durable.commandId == c.commandId)
+	{
+		return;
+	}
+	clearDurableClaim();
+	g_durable.claimActive = true;
+	g_durable.handed = true; // a previous process may have started the effect
+	g_durable.commandId = c.commandId;
+	g_durable.inboxDigest = c.inboxSha256;
+	g_durable.sessionId = c.sessionId;
+	g_durable.commandType = c.commandType;
+	g_durable.turn = c.turn;
+	g_durable.claimSeq = c.seq;
+	g_durable.resultPath = resultPath;
+	g_durable.liveSessionId = liveSessionId;
+	if (g_active.inFlight && g_active.commandId == c.commandId)
+	{
+		// Orphan rehydration (melee, directed fire) resumed it; its terminal resolves the claim.
+		return;
+	}
+	const Durable::ResultEvidence e = Durable::readResultEvidence(g_log.knownResultJson);
+	if (e.parsed && e.commandId == c.commandId && Durable::isTerminalResultStatus(e.status) &&
+	    (e.inboxSha256 == c.inboxSha256 || e.inboxSha256.empty()))
+	{
+		// The previous runtime's receipt survived; only its log record was lost (legacy import).
+		submitResolutionTerminal(g_log.knownResultJson);
+		return;
+	}
+	logDurableOnce("uncertain:" + c.commandId,
+		"unresolved claim after restart: recording an uncertain outcome command_id=" + shortId(c.commandId));
+	submitResolutionTerminal(Durable::buildUncertainTerminalJson(
+		c.commandId, c.commandType, c.sessionId, c.inboxSha256, c.sessionId != liveSessionId));
+}
+
+/// Unhanded acknowledged claims never execute later (§19.3): released when the handler did not
+/// take them promptly, or when the battle they were made for is gone.
+static void serviceUnhandedClaim(const std::string &liveSessionId, bool battleInitialized)
+{
+	if (!g_durable.claimActive || g_durable.handed || g_durable.terminalPending)
+	{
+		return;
+	}
+	if (!battleInitialized || liveSessionId != g_durable.liveSessionId || g_battleGeneration != g_durable.battleGeneration)
+	{
+		releaseClaimNotExecuted("battle_context_changed");
+		return;
+	}
+	if (!Worker::asyncEnabled() && ++g_durable.unhandedServices > 3)
+	{
+		releaseClaimNotExecuted("claim_not_taken");
+	}
+}
+
+/// Start of each tick: log bookkeeping, pinned terminal retry, unhanded and abandoned claims,
+/// restart resolution.
+static void serviceDurableCommandState(const std::string &resultPath, const std::string &liveSessionId, bool battleInitialized)
+{
+	serviceClaimLog(liveSessionId);
+	if (!g_log.ready)
+	{
+		return;
+	}
+	if (g_durable.claimActive && g_durable.pinned && !g_log.append && !g_log.appendUncertain &&
+	    Worker::monotonicMs() >= g_durable.nextPinnedRetryMs)
+	{
+		submitClaimTerminal(g_durable.pinnedJson);
+		return;
+	}
+	if (g_durable.claimActive && !g_durable.handed)
+	{
+		serviceUnhandedClaim(liveSessionId, battleInitialized);
+		return;
+	}
+	if (g_durable.claimActive && !g_durable.terminalPending && !g_active.inFlight)
+	{
+		// A handler returned after the claim without a terminal: never leave the claim open.
+		logDurableOnce("abandoned:" + g_durable.commandId,
+			"claim ended without a terminal result; recording an uncertain outcome command_id=" + shortId(g_durable.commandId));
+		submitClaimTerminal(Durable::buildUncertainTerminalJson(
+			g_durable.commandId, g_durable.commandType, g_durable.sessionId, g_durable.inboxDigest,
+			g_durable.sessionId != liveSessionId));
+		return;
+	}
+	if (battleInitialized && !liveSessionId.empty())
+	{
+		resolveUnresolvedClaim(resultPath, liveSessionId);
+	}
+}
+
+/// G5 refusal (§6.3.4, §18.4.5): the session refusal is recorded first, then the inbox is
+/// quarantined and the terminal projected. Unclaimed: the id stays free for its own session.
+static void refuseForeignSessionCommand(const ClaimGateContext &c)
+{
+	ClaimLog::LogRecord r;
+	r.kind = "session_rejection";
+	r.id = c.commandId;
+	r.sessionId = c.commandSessionId;
+	r.inboxSha256 = c.inboxDigest;
+	r.reason = "STALE_SESSION";
+	r.at = Durable::nowIsoUtc();
+	g_log.context = c;
+	g_log.pendingResultJson = buildRejectedJson(c, "STALE_SESSION", "Command session does not match the live battle session.",
+		"inbox_quarantined");
+	if (!submitAppend(PURPOSE_SESSION_REJECTION, r, false))
+	{
+		return;
+	}
+	serviceAuthoritativeAppend();
+}
+
+static Durable::ResultEvidence knownEvidenceFor(const std::string &commandId, std::string *json)
+{
+	const ClaimLog::TerminalReceipt *receipt = g_log.index.receiptFor(commandId);
+	if (receipt != 0)
+	{
+		*json = receipt->resultJson;
+		return Durable::readResultEvidence(*json);
+	}
+	*json = g_log.knownResultJson;
+	return Durable::readResultEvidence(*json);
+}
+
+/**
+ * The single pre-effect gate (§6.3.2–6.3.3, §18.4.1, §19.3). Returns true only when this process
+ * holds an acknowledged claim for the command and the handler's context still matches it; every
+ * game-state mutation follows. A claim being persisted makes the handler wait (return false) and
+ * re-run on a later tick, where its own validation runs again on the game thread.
+ */
+static bool acquireCommandClaim(const ClaimGateContext &gateIn)
+{
+	ClaimGateContext c = gateIn;
+	c.battleGeneration = g_battleGeneration;
+	if (durableDirectory().dir.empty())
+	{
+		return false;
+	}
+	serviceClaimLog(c.liveSessionId);
+	if (!g_log.ready)
+	{
+		writeEngineState(g_log.blockedReason.empty() ? "persisting" : (g_log.blockedRetryable ? "deferred_storage" : "recovery_required"),
+			g_log.blockedReason.empty() ? "claim_log_opening" : g_log.blockedReason, c.commandId, c.inboxDigest, c.liveSessionId);
+		return false;
+	}
+	if (g_durable.withheldIds.count(c.commandId) != 0)
+	{
+		return false;
+	}
+	if (g_durable.claimActive && !g_durable.handed && g_durable.commandId == c.commandId && !g_durable.terminalPending)
+	{
+		if (Worker::asyncEnabled() && g_log.revalidatedClaimSeq != g_durable.claimSeq)
+		{
+			return false;
+		}
+		if (claimContextMatches(c))
+		{
+			g_durable.handed = true;
+			writeEngineState("claimed", "claim_acquired", c.commandId, c.inboxDigest, c.liveSessionId);
+			COMPANION_FAULT_KILL("kill_after_claim");
+			return true;
+		}
+		releaseClaimNotExecuted("claim_context_changed");
+		return false;
+	}
+	if (g_log.append || g_log.appendUncertain)
+	{
+		if (g_log.purpose == PURPOSE_CLAIM && g_log.context.commandId == c.commandId)
+		{
+			writeEngineState(g_log.appendUncertain ? "claim_uncertain" : "claim_pending",
+				g_log.appendUncertain ? "claim_write_uncertain" : "claim_persisting", c.commandId, c.inboxDigest, c.liveSessionId);
+		}
+		return false;
+	}
+	if (g_durable.pinned)
+	{
+		return false;
+	}
+
+	std::string existingResultJson;
+	Durable::ClaimGateInput in;
+	in.commandId = c.commandId;
+	in.inboxSha256 = c.inboxDigest;
+	in.sessionId = c.commandSessionId;
+	in.commandType = c.commandType;
+	in.journaled = g_log.index.isConsumed(c.commandId);
+	in.lastClaimPresent = g_log.index.lastClaim.present;
+	in.lastClaimCommandId = g_log.index.lastClaim.commandId;
+	in.lastClaimPhase = g_log.index.lastClaim.phase;
+	in.pinnedTerminalForId = g_durable.pinned && g_durable.commandId == c.commandId;
+	in.inFlightForId = g_active.inFlight && g_active.commandId == c.commandId;
+	in.result = knownEvidenceFor(c.commandId, &existingResultJson);
+	in.backupEvidenceForId = false; // looked up by the worker before the claim is written
+	in.sessionRejectedForId = g_log.index.sessionRejected(c.commandSessionId, c.commandId);
+	in.engineStateTombstonedForId = false; // tombstones are log records
+
+	const Durable::ClaimGateDecision decision = Durable::evaluateClaimGate(in);
+	switch (decision)
+	{
+	case Durable::CLAIM_GATE_PROCEED:
+		break;
+	case Durable::CLAIM_GATE_CONFLICT_PRESERVE:
+		applyDuplicateInboxDecision(CompanionCommandRuntimeSupport::DUPLICATE_INBOX_CONFLICT_PRESERVE,
+			c.commandId, c.inboxDigest, c.resultPath, c.conflictPath, existingResultJson,
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+		return false;
+	case Durable::CLAIM_GATE_CONSUMED_NOTE:
+	{
+		std::string priorCommandId;
+		std::string priorStatus;
+		CompanionCommandRuntimeSupport::parseTacticalResultBinding(existingResultJson, &priorCommandId, &priorStatus, 0);
+		if (g_durable.loggedKeys.insert("consumed-note:" + c.commandId).second)
+		{
+			recordDuplicateResultIdentityConflict(c.conflictPath, c.commandId, "consumed_receipt_superseded",
+				priorCommandId, priorStatus, c.inboxDigest);
+		}
+		return false;
+	}
+	case Durable::CLAIM_GATE_RESOLVE_LAST_CLAIM:
+		if (c.battleInitialized && !c.liveSessionId.empty())
+		{
+			resolveUnresolvedClaim(c.resultPath, c.liveSessionId);
+		}
+		return false;
+	case Durable::CLAIM_GATE_REPROMOTE_PINNED:
+		return false; // serviceDurableCommandState retries the pinned terminal
+	case Durable::CLAIM_GATE_RECOVERY_REQUIRED:
+		logDurableOnce("evidence:" + c.commandId,
+			"execution evidence without a claim; command will not execute command_id=" + shortId(c.commandId));
+		writeEngineState("recovery_required", "execution_evidence_without_claim", c.commandId, c.inboxDigest, c.liveSessionId);
+		return false;
+	case Durable::CLAIM_GATE_NO_OP:
+		if (g_log.knownResultJson.empty())
+		{
+			submitProjection(c.resultPath, existingResultJson, c.commandId, c.inboxDigest);
+		}
+		return false;
+	case Durable::CLAIM_GATE_SESSION_REJECTED:
+	case Durable::CLAIM_GATE_WAIT_IN_FLIGHT:
+	case Durable::CLAIM_GATE_WAIT_OTHER_CLAIM:
+	default:
+		logDurableOnce(std::string("gate:") + Durable::claimGateDecisionToken(decision) + ":" + c.commandId,
+			std::string("claim gate ") + Durable::claimGateDecisionToken(decision) + " command_id=" + shortId(c.commandId));
+		return false;
+	}
+
+	// G5: session binding, before the id can enter the namespace.
+	if (!c.battleInitialized || c.liveSessionId.empty())
+	{
+		writeEngineState("waiting_for_battle", "battle_not_initialized", c.commandId, c.inboxDigest, c.liveSessionId);
+		return false;
+	}
+	if (c.commandSessionId != c.liveSessionId)
+	{
+		refuseForeignSessionCommand(c);
+		return false;
+	}
+
+	ClaimLog::LogRecord r;
+	r.kind = "claim";
+	r.id = c.commandId;
+	r.sessionId = c.commandSessionId;
+	r.commandType = c.commandType;
+	r.turn = c.turn;
+	r.inboxSha256 = c.inboxDigest;
+	r.at = Durable::nowIsoUtc();
+	g_log.context = c;
+	g_log.withdrawDuringClaim = false;
+	if (!submitAppend(PURPOSE_CLAIM, r, true))
+	{
+		return false;
+	}
+	serviceAuthoritativeAppend();
+	if (!Worker::asyncEnabled() && g_durable.claimActive && !g_durable.handed && !g_durable.terminalPending &&
+	    g_durable.commandId == c.commandId && claimContextMatches(c))
+	{
+		g_durable.handed = true; // inline completion: same tick
+		writeEngineState("claimed", "claim_acquired", c.commandId, c.inboxDigest, c.liveSessionId);
+		COMPANION_FAULT_KILL("kill_after_claim");
+		return true;
+	}
+	if (g_log.append)
+	{
+		writeEngineState("claim_pending", "claim_persisting", c.commandId, c.inboxDigest, c.liveSessionId);
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Withdraw handshake (§6.6.2 corrected by §18.5, §19.3). Serviced on the main thread between
+// command ticks: in Battlescape from tick(), in Geoscape/Basescape from serviceWithdrawOutsideBattle().
+// It never performs or interrupts gameplay; it acts only on commands that are not executing. The
+// request file is read by the worker; acknowledgements are advisory and follow the durable record.
+// ---------------------------------------------------------------------------------------------
+
+const long long WITHDRAW_PID_CREATION_TOLERANCE_MS = 2000; // Node PID_CREATION_BIND_TOLERANCE_MS
+const std::string::size_type WITHDRAW_RECEIPT_MAX_BYTES = 16 * 1024;
+
+static bool parseWithdrawRequest(const std::string &json, WithdrawRequest *out)
+{
+	*out = WithdrawRequest();
+	return CompanionJsonLite::extractJsonStringField(json, "command_id", &out->commandId) &&
+		CompanionCommandCore::isValidCommandIdFormat(out->commandId) &&
+		CompanionJsonLite::extractJsonStringField(json, "inbox_sha256", &out->inboxSha256) &&
+		CompanionJsonLite::extractJsonStringField(json, "session_id", &out->sessionId) &&
+		CompanionJsonLite::extractJsonInt64Field(json, "engine_pid", &out->enginePid) &&
+		CompanionJsonLite::extractJsonInt64Field(json, "engine_creation_ms", &out->engineCreationMs) &&
+		CompanionJsonLite::extractJsonStringField(json, "nonce", &out->nonce) && !out->nonce.empty() &&
+		CompanionJsonLite::extractJsonStringField(json, "requested_at", &out->requestedAt);
+}
+
+static bool isFinalWithdrawDisposition(const std::string &disposition)
+{
+	static const std::string blocked = "withdraw_blocked";
+	return disposition != "executing" && disposition != "persisting" && disposition.compare(0, blocked.size(), blocked) != 0;
+}
+
+static void writeWithdrawAck(const WithdrawRequest &r, const std::string &disposition, const std::string &receiptJson,
+	const std::string &state)
+{
+	const Durable::EngineProcessIdentity me = Durable::currentEngineProcessIdentity();
+	std::string receipt = "null";
+	if (!receiptJson.empty() && receiptJson.size() <= WITHDRAW_RECEIPT_MAX_BYTES && receiptJson.find('{') != std::string::npos)
+	{
+		receipt = receiptJson;
+		while (!receipt.empty() && (receipt[receipt.size() - 1] == '\n' || receipt[receipt.size() - 1] == '\r'))
+		{
+			receipt.erase(receipt.size() - 1);
+		}
+	}
+	if (g_withdraw.lastNonce != r.nonce || g_withdraw.lastDisposition != disposition)
+	{
+		++g_withdraw.ackSeq;
+	}
+	std::ostringstream ack;
+	ack << "{\"command_id\": \"" << Durable::escapeJsonString(r.commandId) << "\""
+	    << ", \"inbox_sha256\": \"" << Durable::escapeJsonString(r.inboxSha256) << "\""
+	    << ", \"session_id\": \"" << Durable::escapeJsonString(r.sessionId) << "\""
+	    << ", \"engine_pid\": " << r.enginePid
+	    << ", \"engine_creation_ms\": " << r.engineCreationMs
+	    << ", \"nonce\": \"" << Durable::escapeJsonString(r.nonce) << "\""
+	    << ", \"requested_at\": \"" << Durable::escapeJsonString(r.requestedAt) << "\""
+	    << ", \"disposition\": \"" << disposition << "\""
+	    << ", \"ack_seq\": " << g_withdraw.ackSeq
+	    << ", \"acked_by_engine_pid\": " << me.pid
+	    << ", \"acked_by_engine_creation_ms\": " << me.creationMs
+	    << ", \"acked_at\": \"" << Durable::nowIsoUtc() << "\""
+	    << ", \"receipt\": " << receipt << "}";
+	g_withdraw.lastNonce = r.nonce;
+	g_withdraw.lastDisposition = disposition;
+	g_withdraw.lastAckJson = ack.str();
+	writeEngineState(state, "withdraw_" + disposition, r.commandId, r.inboxSha256, r.sessionId);
+	logDurableOnce("withdraw:" + r.nonce + ":" + disposition,
+		"withdraw request command_id=" + shortId(r.commandId) + " disposition=" + disposition);
+}
+
+/// The durable receipt for the id: the log first, then (legacy) the result file as last known.
+static std::string receiptFor(const std::string &commandId, const std::string &digest)
+{
+	const ClaimLog::TerminalReceipt *receipt = g_log.index.receiptFor(commandId);
+	if (receipt != 0)
+	{
+		return receipt->inboxSha256 == digest ? receipt->resultJson : std::string();
+	}
+	if (g_log.index.isConsumed(commandId))
+	{
+		// Imported from the legacy journal: the receipt (if any) is the result file of that era.
+		const Durable::ResultEvidence e = Durable::readResultEvidence(g_log.knownResultJson);
+		if (e.parsed && e.commandId == commandId && Durable::isTerminalResultStatus(e.status) &&
+		    (e.inboxSha256 == digest || e.inboxSha256.empty()))
+		{
+			return g_log.knownResultJson;
+		}
+	}
+	return std::string();
+}
+
+static void processWithdrawRequest(const std::string &requestJson, const std::string &liveSessionId, bool inBattle)
+{
+	WithdrawRequest r;
+	if (!parseWithdrawRequest(requestJson, &r))
+	{
+		logDurableOnce("withdraw-malformed", "withdraw request malformed; ignored");
+		return;
+	}
+	if (r.nonce == g_withdraw.lastNonce && isFinalWithdrawDisposition(g_withdraw.lastDisposition))
+	{
+		return; // already answered; the ack stays in the engine state
+	}
+	// §18.5.1: service only a request bound to this engine incarnation.
+	const Durable::EngineProcessIdentity me = Durable::currentEngineProcessIdentity();
+	const long long skew = r.engineCreationMs > me.creationMs ? r.engineCreationMs - me.creationMs : me.creationMs - r.engineCreationMs;
+	if (r.enginePid != static_cast<long long>(me.pid) || skew > WITHDRAW_PID_CREATION_TOLERANCE_MS)
+	{
+		writeWithdrawAck(r, "identity_mismatch", std::string(), "idle");
+		return;
+	}
+	if (!g_log.ready)
+	{
+		// A terminal receipt in the result file is an answer that needs no claim log (§18.4.1).
+		const Durable::ResultEvidence e = Durable::readResultEvidence(g_log.knownResultJson);
+		if (e.parsed && e.commandId == r.commandId && Durable::isTerminalResultStatus(e.status) &&
+		    (e.inboxSha256 == r.inboxSha256 || e.inboxSha256.empty()))
+		{
+			writeWithdrawAck(r, withdrawDispositionForReceipt(g_log.knownResultJson), g_log.knownResultJson, "idle");
+			return;
+		}
+		if (!g_log.blockedReason.empty() && !g_log.blockedRetryable)
+		{
+			writeWithdrawAck(r, "withdraw_blocked_recovery_required", std::string(), "recovery_required");
+		}
+		else
+		{
+			writeWithdrawAck(r, "persisting", std::string(), "persisting");
+		}
+		return;
+	}
+
+	// Executing in this process: wait for it, never interrupt (§18.5.3).
+	if (g_active.inFlight && g_active.commandId == r.commandId)
+	{
+		writeWithdrawAck(r, "executing", std::string(), "executing");
+		return;
+	}
+	// A record for this id is being persisted: answer once it is durable (§19.3 `persisting`).
+	if ((g_log.append || g_log.appendUncertain) && g_log.record.id == r.commandId)
+	{
+		if (g_log.purpose == PURPOSE_CLAIM)
+		{
+			g_log.withdrawDuringClaim = true;
+		}
+		writeWithdrawAck(r, "persisting", std::string(), "persisting");
+		return;
+	}
+	if (g_durable.claimActive && g_durable.commandId == r.commandId)
+	{
+		if (!g_durable.handed && !g_durable.terminalPending)
+		{
+			releaseClaimNotExecuted("withdrawn_before_handover");
+			writeWithdrawAck(r, "persisting", std::string(), "persisting");
+			return;
+		}
+		if (g_durable.terminalPending || g_durable.pinned)
+		{
+			writeWithdrawAck(r, "persisting", std::string(), "persisting");
+			return;
+		}
+		writeWithdrawAck(r, "executing", std::string(), "executing");
+		return;
+	}
+
+	// A durable terminal receipt for the id is the answer (§18.4.1).
+	const std::string receipt = receiptFor(r.commandId, r.inboxSha256);
+	if (!receipt.empty())
+	{
+		const std::string disposition = withdrawDispositionForReceipt(receipt);
+		if (disposition == "not_executed_tombstoned")
+		{
+			submitInboxQuarantine(r.commandId, r.inboxSha256, "withdrawn-");
+		}
+		writeWithdrawAck(r, disposition, receipt, "idle");
+		return;
+	}
+
+	if (g_log.index.isConsumed(r.commandId))
+	{
+		const ClaimLog::LastClaimView &lc = g_log.index.lastClaim;
+		if (lc.present && lc.commandId == r.commandId && Durable::isUnresolvedClaimPhase(lc.phase))
+		{
+			// Claimed with no outcome (restart): §6.3.7, answered once its terminal is durable.
+			if (inBattle && liveSessionId.empty())
+			{
+				writeWithdrawAck(r, "withdraw_blocked_waiting_for_battle", std::string(), "waiting_for_battle");
+				return;
+			}
+			resolveUnresolvedClaim(durableDirectory().resultPath, liveSessionId);
+			const std::string resolved = receiptFor(r.commandId, r.inboxSha256);
+			if (!resolved.empty())
+			{
+				writeWithdrawAck(r, withdrawDispositionForReceipt(resolved), resolved, "idle");
+				return;
+			}
+			writeWithdrawAck(r, "persisting", std::string(), "persisting");
+			return;
+		}
+		// Consumed earlier and its receipt is gone (legacy import): it can never execute again,
+		// but this engine cannot say what happened. The embedded uncertain outcome is not promoted.
+		writeWithdrawAck(r, "terminal_uncertain",
+			Durable::buildUncertainTerminalJson(r.commandId, std::string(), r.sessionId, r.inboxSha256, r.sessionId != liveSessionId),
+			"idle");
+		return;
+	}
+
+	// Not claimed and not executing: the tombstone (with its complete receipt) is the record.
+	if (!g_log.index.slotFree())
+	{
+		writeWithdrawAck(r, "withdraw_blocked_other_claim", std::string(), "claimed");
+		return;
+	}
+	if (g_log.append || g_log.appendUncertain || g_durable.withheldIds.count(r.commandId) != 0)
+	{
+		writeWithdrawAck(r, "persisting", std::string(), "persisting");
+		return;
+	}
+	ClaimGateContext c;
+	c.commandId = r.commandId;
+	c.inboxDigest = r.inboxSha256;
+	c.commandSessionId = r.sessionId;
+	c.commandType = "UNKNOWN";
+	c.liveSessionId = liveSessionId;
+	c.battleInitialized = inBattle;
+	c.resultPath = durableDirectory().resultPath;
+	std::string inboxDigest;
+	if (!g_lastInboxBytes.empty() && CompanionCommandRuntimeSupport::computeInboxCommandDigestHex(g_lastInboxBytes, &inboxDigest) &&
+	    inboxDigest == r.inboxSha256)
+	{
+		CompanionJsonLite::extractJsonStringField(g_lastInboxBytes, "command_type", &c.commandType);
+		CompanionJsonLite::tryExtractJsonIntField(g_lastInboxBytes, "turn", &c.turn);
+	}
+	const std::string json = buildRejectedJson(c, "WITHDRAWN_BEFORE_EXECUTION",
+		"The order was withdrawn before it was carried out.", "consumed");
+	ClaimLog::LogRecord t;
+	t.kind = "tombstone";
+	t.id = r.commandId;
+	t.sessionId = r.sessionId;
+	t.commandType = c.commandType;
+	t.turn = c.turn;
+	t.inboxSha256 = r.inboxSha256;
+	t.reason = "withdrawn_by_node";
+	t.resultJson = json;
+	t.resultSha256 = Durable::sha256HexOf(json);
+	t.at = Durable::nowIsoUtc();
+	g_log.context = c;
+	g_log.withdrawRequest = r;
+	if (!submitAppend(PURPOSE_TOMBSTONE, t, false))
+	{
+		writeWithdrawAck(r, "persisting", std::string(), "persisting");
+		return;
+	}
+	serviceAuthoritativeAppend();
+	if (g_log.append)
+	{
+		writeWithdrawAck(r, "persisting", std::string(), "persisting");
+	}
+}
+
+static void serviceWithdrawRequest(const std::string &liveSessionId, bool inBattle)
+{
+	if (jobDone(g_log.withdrawRead))
+	{
+		const std::shared_ptr<ReadFileJob> job = g_log.withdrawRead;
+		g_log.withdrawRead.reset();
+		if (job->present)
+		{
+			processWithdrawRequest(job->bytes, liveSessionId, inBattle);
+		}
+	}
+	if (g_log.withdrawRead)
+	{
+		return;
+	}
+	// Called every frame from Geoscape/Basescape and every command tick in battle: look for a
+	// request at most every 250 ms (well inside Node's 30 s acknowledgement wait).
+	const long long now = Worker::monotonicMs();
+	if (g_log.lastWithdrawPollMs != 0 && now - g_log.lastWithdrawPollMs < 250)
+	{
+		return;
+	}
+	g_log.lastWithdrawPollMs = now;
+	const Durable::CommandDirectory d = durableDirectory();
+	if (d.dir.empty())
+	{
+		return;
+	}
+	std::shared_ptr<ReadFileJob> job(new ReadFileJob());
+	job->path = d.withdrawPath;
+	if (!submitOrdered(job))
+	{
+		return;
+	}
+	g_log.withdrawRead = job;
+	if (jobDone(g_log.withdrawRead))
+	{
+		g_log.withdrawRead.reset();
+		if (job->present)
+		{
+			processWithdrawRequest(job->bytes, liveSessionId, inBattle);
+		}
+	}
+}
+
+/// Consumed-id membership from the claim log index (no journal reads on the tick path).
+static bool commandIdConsumed(const std::string &commandId)
+{
+	return g_log.ready && g_log.index.isConsumed(commandId);
+}
+
 
 void fillBindingValidationInput(
 	CompanionCommandCore::TacticalCommandBindingValidationInput *input,
@@ -4708,13 +6494,20 @@ std::string snapshotSha256ForTerminalCommandResult(
 	SavedBattleGame *battle,
 	CompanionCommandCore::CommandLifecycleStatus terminalStatus)
 {
-	std::string snapshotSha256 = g_lastSnapshotSha256;
 	if (battle != 0 &&
 	    CompanionCommandRuntimeSupport::shouldExportSnapshotBeforeTerminalCommandResult(terminalStatus))
 	{
-		CompanionSnapshot::tryExport(battle, &snapshotSha256, g_rulesReferenceExportMod);
+		// R04-02: snapshot capture stays here; its file writes run on the persistence worker ahead of
+		// this result's terminal append and projection (FIFO), so the snapshot lands before the result.
+		// AUDIT-10 A10-04: the prepared digest is recorded with its attempt; submitClaimTerminal claims it
+		// only once that attempt is published (resolveTerminalSnapshotClaim).
+		g_terminalSnapshotClaim = TerminalSnapshotClaim();
+		g_terminalSnapshotClaim.requested = true;
+		CompanionSnapshot::tryExportDeferred(battle, &g_terminalSnapshotClaim.digest,
+			g_rulesReferenceExportMod, &g_terminalSnapshotClaim.attempt);
+		return g_terminalSnapshotClaim.digest;
 	}
-	return snapshotSha256;
+	return g_lastSnapshotSha256;
 }
 
 static void clearRosterCasualtyDeferClock()
@@ -4722,9 +6515,38 @@ static void clearRosterCasualtyDeferClock()
 	g_active.rosterCasualtyDeferStartedAtMs = 0;
 }
 
+static void captureDispatchAuthoritySnapshot(
+	const std::string &controlJson,
+	bool controlPresent,
+	bool aiCommandPermitted)
+{
+	g_active.dispatchControlJson = controlJson;
+	g_active.dispatchControlPresent = controlPresent && !controlJson.empty();
+	g_active.dispatchAuthorityPermitted = aiCommandPermitted && g_active.dispatchControlPresent;
+}
+
+static void clearDispatchAuthoritySnapshot()
+{
+	g_active.dispatchAuthorityPermitted = false;
+	g_active.dispatchControlPresent = false;
+	g_active.dispatchControlJson.clear();
+}
+
 static void beginInFlightCommand()
 {
 	g_active.inFlight = true;
+	g_active.authorityRevokedInFlight = false;
+	g_active.authorityRevokedContextUnavailable = false;
+	++g_active.inFlightAuthorityObsGen;
+	g_active.fireBattleGeneration = g_battleGeneration;
+	clearDispatchAuthoritySnapshot();
+	g_validatedInFlightAuthority = ValidatedInFlightAuthority();
+	g_log.inFlightAuthorityObs.reset();
+	g_log.inFlightAuthorityPollSeq = 0;
+	g_log.inFlightAuthorityObsStartedMs = 0;
+	const long long now = Worker::monotonicMs();
+	g_log.inFlightAuthorityInFlightSinceMs = now;
+	g_log.nextInFlightAuthorityPollMs = now;
 	clearRosterCasualtyDeferClock();
 }
 
@@ -4786,9 +6608,11 @@ bool tryArchiveStaleInboxForExport(
 	{
 		return false;
 	}
-	std::string journalJson;
-	readTextFile(journalPath, &journalJson);
-	const bool journaled = journalContainsCommandId(journalJson, inbox.commandId);
+	if (!g_log.ready)
+	{
+		return false; // consumed-id membership unknown until the claim log is open
+	}
+	const bool journaled = commandIdConsumed(inbox.commandId);
 	const CompanionCommandRuntimeSupport::StaleInboxArchiveReason reason =
 		CompanionCommandRuntimeSupport::evaluateStaleInboxArchive(
 			inbox,
@@ -4912,9 +6736,7 @@ static bool tryTerminalizePersistedCrossSessionOpenResult(
 		return false;
 	}
 
-	std::string journalJson;
-	readTextFile(journalPath, &journalJson);
-	if (!journalContainsCommandId(journalJson, resultCommandId))
+	if (!commandIdConsumed(resultCommandId))
 	{
 		return false;
 	}
@@ -5253,6 +7075,7 @@ void onBattleCompanionBindingContext(SavedBattleGame *battle)
 		(sessionId != g_boundSessionId || tacticalId != g_boundTacticalBattleId);
 	if (contextChanged)
 	{
+		++g_battleGeneration;
 		CompanionRelayPublicationFreshnessCore::onBattleSessionContextChanged();
 		const std::string dir = snapshotDirectory();
 		if (!dir.empty())
@@ -5306,11 +7129,157 @@ bool isMoveInFlight()
 		 g_active.kind == ActiveCommand::KIND_MC_MOVE);
 }
 
+bool isRosterDirectedFireInFlight(SavedBattleGame *battle)
+{
+	if (!g_active.inFlight || !isDirectedFireKind(g_active.kind))
+	{
+		return false;
+	}
+	const BattleUnit *unit = findUnitById(battle, g_active.snapParsed.actorUnitId);
+	return unit != 0 && !unit->isOut();
+}
+
+bool isRosterThrowOrGuidedLaunchInFlight(SavedBattleGame *battle)
+{
+	if (!g_active.inFlight || !isTaggedThrowOrLaunchKind(g_active.kind))
+	{
+		return false;
+	}
+	const BattleUnit *unit = findUnitById(battle, g_active.kind == ActiveCommand::KIND_THROW
+		? g_active.throwParsed.actorUnitId
+		: g_active.guidedLaunchParsed.actorUnitId);
+	return unit != 0 && !unit->isOut();
+}
+
+bool isRosterMeleeInFlight(SavedBattleGame *battle)
+{
+	if (!g_active.inFlight || !isMeleeKind(g_active.kind))
+	{
+		return false;
+	}
+	const BattleUnit *unit = findUnitById(battle, g_active.meleeParsed.actorUnitId);
+	return unit != 0 && !unit->isOut();
+}
+
+bool shouldStopRosterFire(SavedBattleGame *battle, long long fireGeneration)
+{
+	if (!fireGeneration)
+		return false;
+	return !g_active.inFlight ||
+		(!isTaggedThrowOrLaunchKind(g_active.kind) && !isDirectedFireKind(g_active.kind) && !isMeleeKind(g_active.kind)) ||
+		fireGeneration != g_active.inFlightAuthorityObsGen || g_active.authorityRevokedInFlight ||
+		!battle || battle != g_battleGenerationBattle || g_active.fireBattleGeneration != g_battleGeneration ||
+		battle->getCompanionEventLog().getSessionId() != activeInFlightCommandSessionId();
+}
+
+void serviceWithdrawOutsideBattle()
+{
+	// Geoscape and Basescape: no battle, so no command can be executing in this process. The claim
+	// log is serviced too, so an acknowledged claim made for a battle that ended is released.
+	CompanionSnapshot::serviceDeferredExports(0);
+	serviceClaimLog(std::string());
+	if (g_log.ready)
+	{
+		serviceUnhandedClaim(std::string(), false);
+	}
+	serviceWithdrawRequest(std::string(), false);
+}
+
+void enablePersistenceWorker()
+{
+	Worker::enableAsync();
+}
+
+void shutdownPersistenceWorker()
+{
+	Worker::shutdownDrain(Worker::SHUTDOWN_DRAIN_MS);
+}
+
+bool hasApplicableInFlightAuthorityObservationForTestHarness()
+{
+	return g_active.inFlight
+		&& g_validatedInFlightAuthority.commandObsGeneration == g_active.inFlightAuthorityObsGen
+		&& g_validatedInFlightAuthority.receivedAtMs > 0;
+}
+
+std::string projectedResultJsonForTestHarness()
+{
+	return g_log.knownResultJson;
+}
+
+long long inFlightAuthorityObsGenerationForTestHarness()
+{
+	return g_active.inFlight ? g_active.inFlightAuthorityObsGen : 0;
+}
+
+long long inboxObservationCountForTestHarness()
+{
+	return g_inboxObservationCountForTestHarness;
+}
+
+std::string lastObservedInboxForTestHarness()
+{
+	return g_lastInboxBytes;
+}
+
+std::string inFlightCommandIdForTestHarness()
+{
+	return g_active.inFlight ? g_active.commandId : std::string();
+}
+
+long long inFlightAuthorityObservationSeqForTestHarness()
+{
+	return hasApplicableInFlightAuthorityObservationForTestHarness() ? g_validatedInFlightAuthority.pollSeq : 0;
+}
+
+long long inFlightNativeCancelRequestCountForTestHarness()
+{
+	return g_inFlightNativeCancelRequests;
+}
+
+ResultProjectionStatusForTestHarness resultProjectionStatusForTestHarness()
+{
+	ResultProjectionStatusForTestHarness s;
+	s.intendedJson = g_log.lastProjectionSubmitted;
+	s.publishedJson = g_log.publishedResultJson;
+	s.inFlight = static_cast<bool>(g_log.projectionInFlight);
+	s.admissionPending = static_cast<bool>(g_log.pendingProjection);
+	s.retryScheduled = static_cast<bool>(g_log.projectionRetry);
+	s.recoveryRequired = g_log.projectionRecoveryRequired;
+	s.consecutiveFailures = g_log.projectionConsecutiveFailures;
+	s.lastOsError = g_log.projectionLastOsError;
+	s.attempts = g_log.projectionAttempts;
+	s.failures = g_log.projectionFailures;
+	s.retries = g_log.projectionRetries;
+	s.startupDecision = g_log.startupResultDecision;
+	return s;
+}
+
+bool isClaimLogReadyForTestHarness()
+{
+	return g_log.ready;
+}
+
 void abandonInFlightCommandForTestHarness()
 {
 	g_active.inFlight = false;
 	g_active.kind = ActiveCommand::KIND_NONE;
+	g_active.inFlightAuthorityObsGen = 0;
+	clearDispatchAuthoritySnapshot();
+	g_validatedInFlightAuthority = ValidatedInFlightAuthority();
 	clearRosterCasualtyDeferClock();
+	// Stage 4: the harness discards the command together with its relay files, so the
+	// in-process claim bookkeeping goes too. Production never calls this function; there an
+	// abandoned claim is promoted as an uncertain terminal by serviceDurableCommandState().
+	g_durable = DurableClaimState();
+	g_withdraw = WithdrawServiceState();
+	g_terminalSnapshotClaim = TerminalSnapshotClaim();
+	// The claim log is reopened from disk on the next tick (the harness may have reset its files).
+	resetClaimLogRuntime();
+	g_log.knownResultJson.clear();
+	g_log.pendingResultJson.clear();
+	g_inboxCachedMtime = 0;
+	g_lastInboxBytes.clear();
 }
 
 int getInFlightActorUnitId()
@@ -5348,9 +7317,10 @@ int getInFlightActorUnitId()
 	}
 }
 
-void notifySnapShotProjectileLaunched(int actorUnitId)
+void notifySnapShotProjectileLaunched(int actorUnitId, long long fireGeneration)
 {
-	if (!g_active.inFlight || !isDirectedFireOrHwpFireKind(g_active.kind))
+	if (!g_active.inFlight || !isDirectedFireOrHwpFireKind(g_active.kind) ||
+	    fireGeneration != (isDirectedFireKind(g_active.kind) ? g_active.inFlightAuthorityObsGen : 0))
 	{
 		return;
 	}
@@ -5375,9 +7345,10 @@ void notifySnapShotProjectileLaunched(int actorUnitId)
 	g_active.snapProjectileLaunched = true;
 }
 
-void notifyThrowProjectileLaunched(int actorUnitId)
+void notifyThrowProjectileLaunched(int actorUnitId, long long actionGeneration)
 {
-	if (!g_active.inFlight)
+	if (!g_active.inFlight ||
+	    actionGeneration != (isTaggedThrowOrLaunchKind(g_active.kind) ? g_active.inFlightAuthorityObsGen : 0))
 	{
 		return;
 	}
@@ -5406,9 +7377,10 @@ void notifyThrowProjectileLaunched(int actorUnitId)
 	g_active.snapProjectileLaunched = true;
 }
 
-void noteSnapShotBattleActionPop(int actorUnitId, const std::string &actionResult)
+void noteSnapShotBattleActionPop(int actorUnitId, const std::string &actionResult, long long fireGeneration)
 {
-	if (!g_active.inFlight || !isDirectedFireOrHwpFireKind(g_active.kind))
+	if (!g_active.inFlight || !isDirectedFireOrHwpFireKind(g_active.kind) ||
+	    fireGeneration != (isDirectedFireKind(g_active.kind) ? g_active.inFlightAuthorityObsGen : 0))
 	{
 		return;
 	}
@@ -5443,9 +7415,9 @@ static std::string companionMeleePublicTargetStatus(BattleUnit *target)
 	return "active";
 }
 
-void noteMeleeAttackResolved(int actorUnitId, BattleUnit *target, bool meleeHit)
+void noteMeleeAttackResolved(int actorUnitId, long long actionGeneration, bool meleeHit)
 {
-	if (!g_active.inFlight || !isMeleeKind(g_active.kind))
+	if (!g_active.inFlight || !isMeleeKind(g_active.kind) || actionGeneration != g_active.inFlightAuthorityObsGen)
 	{
 		return;
 	}
@@ -5455,18 +7427,11 @@ void noteMeleeAttackResolved(int actorUnitId, BattleUnit *target, bool meleeHit)
 	}
 	g_active.meleeAttackResolved = true;
 	g_active.meleeHit = meleeHit;
-	if (target != 0)
-	{
-		g_active.targetIncapacitated = target->getStatus() == STATUS_UNCONSCIOUS ||
-			(target->getHealth() > 0 && target->getStunlevel() >= target->getHealth());
-		g_active.targetKilled = target->getStatus() == STATUS_DEAD || target->getHealth() <= 0;
-		g_active.meleeTargetStatus = companionMeleePublicTargetStatus(target);
-	}
 }
 
-void noteMeleeBattleActionPop(int actorUnitId, const std::string &actionResult)
+void noteMeleeBattleActionPop(int actorUnitId, const std::string &actionResult, long long actionGeneration)
 {
-	if (!g_active.inFlight || !isMeleeKind(g_active.kind))
+	if (!g_active.inFlight || !isMeleeKind(g_active.kind) || actionGeneration != g_active.inFlightAuthorityObsGen)
 	{
 		return;
 	}
@@ -5480,9 +7445,10 @@ void noteMeleeBattleActionPop(int actorUnitId, const std::string &actionResult)
 	}
 }
 
-void noteThrowBattleActionPop(int actorUnitId, const std::string &actionResult)
+void noteThrowBattleActionPop(int actorUnitId, const std::string &actionResult, long long actionGeneration)
 {
-	if (!g_active.inFlight || !isThrowOrGuidedLaunchKind(g_active.kind))
+	if (!g_active.inFlight || !isThrowOrGuidedLaunchKind(g_active.kind) ||
+	    actionGeneration != (isTaggedThrowOrLaunchKind(g_active.kind) ? g_active.inFlightAuthorityObsGen : 0))
 	{
 		return;
 	}
@@ -5570,9 +7536,7 @@ static bool tryRehydrateOrphanedDirectedFireActive(
 		return false;
 	}
 
-	std::string journalJson;
-	readTextFile(journalPath, &journalJson);
-	if (!journalContainsCommandId(journalJson, resultCommandId))
+	if (!commandIdConsumed(resultCommandId))
 	{
 		return false;
 	}
@@ -5665,9 +7629,7 @@ static bool tryRehydrateOrphanedMeleeActive(
 		return false;
 	}
 
-	std::string journalJson;
-	readTextFile(journalPath, &journalJson);
-	if (!journalContainsCommandId(journalJson, resultCommandId))
+	if (!commandIdConsumed(resultCommandId))
 	{
 		return false;
 	}
@@ -5732,6 +7694,387 @@ static bool tryRehydrateOrphanedMeleeActive(
 	return true;
 }
 
+static bool pollInboxAsync(const std::string &commandPath, const std::string &sessionId, std::string *inbox)
+{
+	if (jobDone(g_log.inboxPoll))
+	{
+		const auto job = g_log.inboxPoll;
+		g_log.inboxPoll.reset();
+		if (job->battleGeneration == g_battleGeneration && job->session == sessionId && job->present)
+		{
+			inbox->swap(job->bytes);
+			return true;
+		}
+	}
+	const long long now = Worker::monotonicMs();
+	if (!g_log.inboxPoll && now >= g_log.nextInboxPollMs)
+	{
+		std::shared_ptr<InboxPollJob> job(new InboxPollJob());
+		job->path = commandPath;
+		job->battleGeneration = g_battleGeneration;
+		job->session = sessionId;
+		if (submitOrdered(job))
+		{
+			g_log.inboxPoll = job;
+			g_log.nextInboxPollMs = now + CompanionCommandRuntimeSupport::COMMAND_INBOX_MIN_POLL_INTERVAL_MS;
+		}
+	}
+	return false;
+}
+
+static std::shared_ptr<ClaimInputsJob> readInputsAfterClaim(const std::string &controlPath, const std::string &sessionId)
+{
+	if (!g_log.claimInputs)
+	{
+		std::shared_ptr<ClaimInputsJob> job(new ClaimInputsJob());
+		job->dir = durableDirectory();
+		job->controlPath = controlPath;
+		job->claimSeq = g_durable.claimSeq;
+		job->battleGeneration = g_battleGeneration;
+		if (submitOrdered(job))
+		{
+			g_log.claimInputs = job;
+		}
+		return std::shared_ptr<ClaimInputsJob>();
+	}
+	if (!jobDone(g_log.claimInputs))
+	{
+		return std::shared_ptr<ClaimInputsJob>();
+	}
+	const auto job = g_log.claimInputs;
+	g_log.claimInputs.reset();
+	if (job->claimSeq != g_durable.claimSeq || job->battleGeneration != g_battleGeneration)
+	{
+		return std::shared_ptr<ClaimInputsJob>();
+	}
+	if (!job->withdraw.empty())
+	{
+		processWithdrawRequest(job->withdraw, sessionId, true);
+	}
+	if (!g_durable.claimActive || g_durable.terminalPending || g_log.append || g_log.appendUncertain)
+	{
+		return std::shared_ptr<ClaimInputsJob>();
+	}
+	if (!job->inboxPresent || Durable::sha256HexOf(job->inbox) != g_durable.inboxDigest)
+	{
+		releaseClaimNotExecuted("inbox_changed");
+		return std::shared_ptr<ClaimInputsJob>();
+	}
+	g_log.revalidatedClaimSeq = job->claimSeq;
+	return job;
+}
+
+static int inFlightActorUnitIdForObservation()
+{
+	if (!g_active.inFlight)
+	{
+		return -1;
+	}
+	switch (g_active.kind)
+	{
+	case ActiveCommand::KIND_MOVE:
+	case ActiveCommand::KIND_HWP_MOVE:
+	case ActiveCommand::KIND_MC_MOVE:
+		return g_active.moveParsed.actorUnitId;
+	case ActiveCommand::KIND_MELEE:
+		return g_active.meleeParsed.actorUnitId;
+	case ActiveCommand::KIND_SNAP_SHOT:
+	case ActiveCommand::KIND_AUTO_SHOT:
+	case ActiveCommand::KIND_AIMED_SHOT:
+	case ActiveCommand::KIND_MC_SNAP_SHOT:
+	case ActiveCommand::KIND_MC_AUTO_SHOT:
+	case ActiveCommand::KIND_MC_AIMED_SHOT:
+		return g_active.snapParsed.actorUnitId;
+	case ActiveCommand::KIND_THROW:
+	case ActiveCommand::KIND_MC_THROW:
+		return g_active.throwParsed.actorUnitId;
+	case ActiveCommand::KIND_GUIDED_LAUNCH:
+	case ActiveCommand::KIND_HWP_GUIDED_LAUNCH:
+		return g_active.guidedLaunchParsed.actorUnitId;
+	case ActiveCommand::KIND_HWP_FIRE:
+		return g_active.hwpFireParsed.actorUnitId;
+	default:
+		return -1;
+	}
+}
+
+static bool inFlightActorLocallyAiControlled(SavedBattleGame *battle, BattleUnit *unit)
+{
+	if (unit == 0 || battle == 0)
+	{
+		return false;
+	}
+	return battle->getCompanionTacticalAiSoldierIds().count(unit->getId()) != 0;
+}
+
+static void evaluateInFlightAuthorityFromControlJson(
+	SavedGame *campaign,
+	SavedBattleGame *battle,
+	BattleUnit *unit,
+	const std::string &controlJson,
+	bool controlPresent,
+	const std::string &sessionId,
+	bool *aiPermitted,
+	InFlightAuthorityResolveState *denyState)
+{
+	*aiPermitted = false;
+	*denyState = IF_AUTH_RESOLVE_UNAVAILABLE;
+	if (unit == 0 || battle == 0)
+	{
+		return;
+	}
+	if (!inFlightActorLocallyAiControlled(battle, unit))
+	{
+		*denyState = IF_AUTH_RESOLVE_REVOKED;
+		return;
+	}
+	if (!controlPresent || controlJson.empty())
+	{
+		return;
+	}
+	const CompanionTacticalAuthorityCore::TacticalAuthorityDecision authority =
+		tacticalAuthorityForActor(campaign, battle, unit, controlJson, sessionId);
+	if (authority.aiCommandPermitted)
+	{
+		*aiPermitted = true;
+		return;
+	}
+	CompanionSoldierOwnershipCore::RelayControlBindingContext ctx = {};
+	ctx.battleSessionId = sessionId;
+	if (campaign != 0)
+	{
+		ctx.campaignId = campaign->getCompanionCampaignId();
+	}
+	ctx.tacticalBattleId = battle->getCompanionTacticalBattleId();
+	const CompanionSoldierOwnershipCore::RelayControlDiagnostics diag =
+		CompanionSoldierOwnershipCore::computeRelayControlDiagnostics(
+			controlJson, true, ctx, unit->getId(),
+			CompanionCampaignOwnershipCore::resolveCampaignSoldierControlMode(
+				battle->getCompanionTacticalAiSoldierIds(), unit->getId(),
+				isCompanionMoveActor(unit, campaign)),
+			battle->getCompanionTacticalAiSoldierIds().count(unit->getId()) != 0);
+	*denyState = (!diag.controlJsonParseOk || !diag.relayBindingMatch)
+		? IF_AUTH_RESOLVE_UNAVAILABLE
+		: IF_AUTH_RESOLVE_REVOKED;
+}
+
+static void serviceInFlightAuthorityObservation(const std::string &controlPath, const std::string &sessionId)
+{
+	if (!Worker::asyncEnabled() || !g_active.inFlight)
+	{
+		return;
+	}
+	if (jobDone(g_log.inFlightAuthorityObs))
+	{
+		const auto job = g_log.inFlightAuthorityObs;
+		g_log.inFlightAuthorityObs.reset();
+		g_log.inFlightAuthorityObsStartedMs = 0;
+		const int actorId = inFlightActorUnitIdForObservation();
+		if (job->battleGeneration == g_battleGeneration && job->sessionId == sessionId
+		    && job->commandId == g_active.commandId
+		    && job->commandObsGeneration == g_active.inFlightAuthorityObsGen
+		    && job->actorUnitId == actorId && job->pollSeq >= g_validatedInFlightAuthority.pollSeq)
+		{
+			g_validatedInFlightAuthority.commandObsGeneration = job->commandObsGeneration;
+			g_validatedInFlightAuthority.pollSeq = job->pollSeq;
+			g_validatedInFlightAuthority.receivedAtMs =
+				job->acquiredAtMs > 0 ? job->acquiredAtMs : Worker::monotonicMs();
+			g_validatedInFlightAuthority.controlPresent = job->present;
+			g_validatedInFlightAuthority.controlJson = job->present ? job->bytes : std::string();
+		}
+	}
+	const long long now = Worker::monotonicMs();
+	const bool duePoll = !g_log.inFlightAuthorityObs && now >= g_log.nextInFlightAuthorityPollMs;
+	if (duePoll)
+	{
+		const int actorId = inFlightActorUnitIdForObservation();
+		if (actorId <= 0)
+		{
+			return;
+		}
+		std::shared_ptr<InFlightAuthorityObsJob> job(new InFlightAuthorityObsJob());
+		job->path = controlPath;
+		job->battleGeneration = g_battleGeneration;
+		job->sessionId = sessionId;
+		job->commandId = g_active.commandId;
+		job->actorUnitId = actorId;
+		job->commandObsGeneration = g_active.inFlightAuthorityObsGen;
+		job->pollSeq = ++g_log.inFlightAuthorityPollSeq;
+		if (submitOrdered(job))
+		{
+			g_log.inFlightAuthorityObs = job;
+			g_log.inFlightAuthorityObsStartedMs = now;
+			g_log.nextInFlightAuthorityPollMs = now + IN_FLIGHT_AUTHORITY_POLL_INTERVAL_MS;
+		}
+	}
+}
+
+static InFlightAuthorityResolveResult resolveInFlightAuthorityForUnit(
+	SavedGame *campaign,
+	SavedBattleGame *battle,
+	BattleUnit *unit,
+	const std::string &controlPath,
+	const std::string &sessionId,
+	const std::string &syncControlJson,
+	bool syncControlReadOk)
+{
+	InFlightAuthorityResolveResult out;
+	if (unit == 0)
+	{
+		out.state = IF_AUTH_RESOLVE_UNAVAILABLE;
+		return out;
+	}
+	if (!Worker::asyncEnabled())
+	{
+		bool aiPermitted = false;
+		InFlightAuthorityResolveState deny = IF_AUTH_RESOLVE_UNAVAILABLE;
+		const bool controlPresent = syncControlReadOk && !syncControlJson.empty();
+		evaluateInFlightAuthorityFromControlJson(
+			campaign, battle, unit, syncControlJson, controlPresent, sessionId, &aiPermitted, &deny);
+		if (aiPermitted)
+		{
+			out.state = IF_AUTH_RESOLVE_PERMITTED;
+			out.aiCommandPermitted = true;
+		}
+		else
+		{
+			out.state = deny;
+		}
+		return out;
+	}
+
+	serviceInFlightAuthorityObservation(controlPath, sessionId);
+	const long long now = Worker::monotonicMs();
+	if (!inFlightActorLocallyAiControlled(battle, unit))
+	{
+		out.state = IF_AUTH_RESOLVE_REVOKED;
+		return out;
+	}
+
+	const bool refreshOutstanding = g_log.inFlightAuthorityObs && !jobDone(g_log.inFlightAuthorityObs);
+	if (refreshOutstanding && g_log.inFlightAuthorityObsStartedMs > 0
+	    && now - g_log.inFlightAuthorityObsStartedMs > IN_FLIGHT_AUTHORITY_WORKER_STALL_MAX_MS)
+	{
+		out.state = IF_AUTH_RESOLVE_UNAVAILABLE;
+		return out;
+	}
+
+	const bool haveApplicableObservation =
+		g_validatedInFlightAuthority.commandObsGeneration == g_active.inFlightAuthorityObsGen
+		&& g_validatedInFlightAuthority.receivedAtMs > 0;
+
+	if (!haveApplicableObservation)
+	{
+		bool dispatchPermitted = false;
+		InFlightAuthorityResolveState dispatchDeny = IF_AUTH_RESOLVE_UNAVAILABLE;
+		if (g_active.dispatchControlPresent)
+		{
+			evaluateInFlightAuthorityFromControlJson(
+				campaign, battle, unit, g_active.dispatchControlJson, true, sessionId,
+				&dispatchPermitted, &dispatchDeny);
+		}
+		if (!dispatchPermitted)
+		{
+			out.state = dispatchDeny;
+			return out;
+		}
+		if (now - g_log.inFlightAuthorityInFlightSinceMs > IN_FLIGHT_AUTHORITY_INITIAL_OBSERVATION_MAX_MS)
+		{
+			out.state = IF_AUTH_RESOLVE_UNAVAILABLE;
+			return out;
+		}
+		out.state = IF_AUTH_RESOLVE_PERMITTED_DEFER_TERMINAL;
+		out.aiCommandPermitted = true;
+		return out;
+	}
+
+	const long long observationAgeMs = now - g_validatedInFlightAuthority.receivedAtMs;
+	if (observationAgeMs > IN_FLIGHT_AUTHORITY_MAX_OBSERVATION_AGE_MS)
+	{
+		out.state = IF_AUTH_RESOLVE_UNAVAILABLE;
+		return out;
+	}
+
+	bool aiPermitted = false;
+	InFlightAuthorityResolveState deny = IF_AUTH_RESOLVE_UNAVAILABLE;
+	evaluateInFlightAuthorityFromControlJson(
+		campaign, battle, unit, g_validatedInFlightAuthority.controlJson,
+		g_validatedInFlightAuthority.controlPresent, sessionId, &aiPermitted, &deny);
+	if (!aiPermitted)
+	{
+		out.state = deny;
+		return out;
+	}
+
+	if (refreshOutstanding)
+	{
+		out.state = IF_AUTH_RESOLVE_PERMITTED_DEFER_TERMINAL;
+		out.aiCommandPermitted = true;
+		return out;
+	}
+
+	out.state = IF_AUTH_RESOLVE_PERMITTED;
+	out.aiCommandPermitted = true;
+	return out;
+}
+
+static bool shouldDeferInFlightTerminalForAuthority(
+	const InFlightAuthorityResolveResult &auth,
+	bool battleBusy)
+{
+	return auth.state == IF_AUTH_RESOLVE_PERMITTED_DEFER_TERMINAL
+		&& auth.aiCommandPermitted
+		&& battleBusy;
+}
+
+static void applyInFlightAuthorityToCompletion(
+	const InFlightAuthorityResolveResult &auth,
+	bool battleBusy,
+	bool *aiCommandPermitted,
+	bool *authorityObservationPending,
+	bool *authorityContextUnavailable)
+{
+	*authorityObservationPending = shouldDeferInFlightTerminalForAuthority(auth, battleBusy);
+	*authorityContextUnavailable = auth.state == IF_AUTH_RESOLVE_UNAVAILABLE;
+	*aiCommandPermitted = auth.aiCommandPermitted;
+}
+
+/// AUDIT-10 P03-D1 (roster directed fire, THROW, GUIDED_LAUNCH; HWP fire and guided launch; MC directed
+/// fire): on the first in-flight observation that AI authority is gone, latch the revocation and request
+/// native cancellation exactly once. Stock
+/// semantics are kept: rounds, TU and ammunition already committed stand. Later ticks keep the command in
+/// flight (the terminal evaluator waits for an idle native stack) and must not cancel again: each stock
+/// cancel() skips the trajectory then in flight. The latched interruption then overrides the live
+/// observation, so a later restored assignment cannot turn the interrupted command into COMPLETED.
+static void applyLatchedInFlightRevocation(
+	BattlescapeGame *game,
+	BattleUnit *unit,
+	bool permittedNow,
+	bool contextUnavailableNow,
+	bool *aiCommandPermitted,
+	bool *authorityObservationPending,
+	bool *authorityContextUnavailable)
+{
+	if (!g_active.authorityRevokedInFlight && unit != 0 && !permittedNow)
+	{
+		g_active.authorityRevokedInFlight = true;
+		g_active.authorityRevokedContextUnavailable = contextUnavailableNow;
+		++g_inFlightNativeCancelRequests;
+		logCommandDiagnostic("in-flight AI authority revoked; requesting native cancellation once command_id="
+			+ g_active.commandId.substr(0, 8) + "...");
+		// Tagged turns, shots, throws, guided launches and melee strikes consume the latch at their next
+		// commitment boundary. Generic cancel would skip a live trajectory or act on an unrelated front state.
+		if (!isDirectedFireKind(g_active.kind) && !isTaggedThrowOrLaunchKind(g_active.kind) && !isMeleeKind(g_active.kind))
+			game->cancelCurrentAction();
+	}
+	if (g_active.authorityRevokedInFlight)
+	{
+		*aiCommandPermitted = false;
+		*authorityObservationPending = false;
+		*authorityContextUnavailable = g_active.authorityRevokedContextUnavailable;
+	}
+}
+
 void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, bool battleInitialized)
 {
 	const CommandTickDepthGuard depthGuard;
@@ -5740,6 +8083,14 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		return;
 	}
 	g_rulesReferenceExportMod = game->getMod();
+	// R04-02: record snapshot exports whose deferred writes completed, before reading any inbox.
+	CompanionSnapshot::serviceDeferredExports(battle);
+	if (battle != g_battleGenerationBattle)
+	{
+		// A different battle object (new battle, save load): claims made for the old one never execute.
+		++g_battleGeneration;
+		g_battleGenerationBattle = battle;
+	}
 	const std::string dir = snapshotDirectory();
 	if (dir.empty())
 	{
@@ -5752,15 +8103,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 	const std::string journalPath = joinPath(dir, "tactical-command-journal.json");
 
 	std::string controlJson;
-	const bool controlReadOk = readTextFile(controlPath, &controlJson);
+	const bool asyncPersistence = Worker::asyncEnabled();
+	bool controlReadOk = !asyncPersistence && readTextFile(controlPath, &controlJson);
 	const std::string &sessionId = battle->getCompanionEventLog().getSessionId();
 
-	if (!tryRehydrateOrphanedMeleeActive(game, battle, sessionId, commandPath, resultPath, journalPath) &&
+	const bool inspectLegacyExecution = !asyncPersistence ||
+		(!g_durable.terminalPending && g_log.ready && !g_active.inFlight &&
+		Durable::readResultEvidence(g_log.knownResultJson).status == "EXECUTING");
+	if (inspectLegacyExecution && !tryRehydrateOrphanedMeleeActive(game, battle, sessionId, commandPath, resultPath, journalPath) &&
 	    !tryRehydrateOrphanedDirectedFireActive(game, battle, sessionId, commandPath, resultPath, journalPath))
 	{
 		tryResolveOrphanedDirectedFireSessionBoundary(
 			game, battle, sessionId, commandPath, resultPath, journalPath);
 	}
+
+	serviceDurableCommandState(resultPath, sessionId, battleInitialized);
+	serviceWithdrawRequest(sessionId, battleInitialized);
 
 	if (g_active.inFlight)
 	{
@@ -5771,17 +8129,29 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		if (isMeleeKind(g_active.kind))
 		{
 			BattleUnit *unit = findUnitById(battle, g_active.meleeParsed.actorUnitId);
-			const CompanionTacticalAuthorityCore::TacticalAuthorityDecision authority =
-				tacticalAuthorityForActor(campaign, battle, unit, controlJson, sessionId);
-			const bool aiCommandPermitted = authority.aiCommandPermitted;
-			if (unit != 0 && !aiCommandPermitted)
+			const InFlightAuthorityResolveResult auth = resolveInFlightAuthorityForUnit(
+				campaign, battle, unit, controlPath, sessionId, controlJson, controlReadOk);
+			if (shouldDeferInFlightTerminalForAuthority(auth, game->isBusy()))
 			{
-				game->cancelCurrentAction();
+				return;
 			}
+			bool aiCommandPermitted = false;
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			applyInFlightAuthorityToCompletion(
+				auth, game->isBusy(), &aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
+			applyLatchedInFlightRevocation(game, unit, auth.aiCommandPermitted,
+				auth.state == IF_AUTH_RESOLVE_UNAVAILABLE,
+				&aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
+			// A turn not yet finished or a committed strike still resolving: the result waits for native settlement.
+			if (game->isBusy())
+				return;
 			CompanionCommandCore::MeleeCompletionInput done = {};
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
 			done.actorStillAiControlled = aiCommandPermitted;
+			done.authorityObservationPending = authorityObservationPending;
+			done.authorityContextUnavailable = authorityContextUnavailable;
 			done.attackResolved = g_active.meleeAttackResolved;
 			done.actionResult = g_active.meleeActionResult;
 
@@ -5795,7 +8165,9 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			std::string publicReason;
 			if (terminal == CompanionCommandCore::CMD_INTERRUPTED)
 			{
-				publicReason = "Melee attack interrupted or incomplete.";
+				publicReason = done.authorityContextUnavailable
+					? "Melee attack interrupted: AI ownership context unavailable."
+					: "Melee attack interrupted or incomplete.";
 			}
 			else if (terminal == CompanionCommandCore::CMD_FAILED)
 			{
@@ -5817,6 +8189,15 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 				}
 			}
 			const bool includeOutcome = terminal == CompanionCommandCore::CMD_COMPLETED;
+			// The target as settled: after damage, casualty checks and any knockout or death.
+			BattleUnit *target = findUnitById(battle, g_active.meleeParsed.targetUnitId);
+			if (target != 0)
+			{
+				g_active.targetIncapacitated = target->getStatus() == STATUS_UNCONSCIOUS ||
+					(target->getHealth() > 0 && target->getStunlevel() >= target->getHealth());
+				g_active.targetKilled = target->getStatus() == STATUS_DEAD || target->getHealth() <= 0;
+				g_active.meleeTargetStatus = companionMeleePublicTargetStatus(target);
+			}
 			const std::string json = buildMeleeAttackResultJson(
 				g_active.meleeParsed,
 				terminal,
@@ -5851,20 +8232,37 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 				? g_active.throwParsed.actorUnitId
 				: g_active.guidedLaunchParsed.actorUnitId;
 			BattleUnit *unit = findUnitById(battle, actorUnitId);
-			const CompanionTacticalAuthorityCore::TacticalAuthorityDecision authority =
-				tacticalAuthorityForActor(campaign, battle, unit, controlJson, sessionId);
-			const bool aiCommandPermitted = g_active.kind == ActiveCommand::KIND_MC_THROW
-				? CompanionTacticalMcHostileAuthorityCore::evaluateMcRemoteCommandAuthority(
-					g_active.mcEquipmentAuthority).accepted
-				: authority.aiCommandPermitted;
-			if (unit != 0 && !aiCommandPermitted)
+			bool aiCommandPermitted = false;
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			if (g_active.kind == ActiveCommand::KIND_MC_THROW)
 			{
-				game->cancelCurrentAction();
+				aiCommandPermitted = CompanionTacticalMcHostileAuthorityCore::evaluateMcRemoteCommandAuthority(
+					g_active.mcEquipmentAuthority).accepted;
 			}
+			else
+			{
+				const InFlightAuthorityResolveResult auth = resolveInFlightAuthorityForUnit(
+					campaign, battle, unit, controlPath, sessionId, controlJson, controlReadOk);
+				if (shouldDeferInFlightTerminalForAuthority(auth, game->isBusy()))
+				{
+					return;
+				}
+				applyInFlightAuthorityToCompletion(
+					auth, game->isBusy(), &aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
+				applyLatchedInFlightRevocation(game, unit, auth.aiCommandPermitted,
+					auth.state == IF_AUTH_RESOLVE_UNAVAILABLE,
+					&aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
+			}
+			// As for roster fire: actor loss must not settle a throw or launch whose native states are unfinished.
+			if (isTaggedThrowOrLaunchKind(g_active.kind) && game->isBusy())
+				return;
 			CompanionCommandCore::SnapShotCompletionInput done = {};
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
 			done.actorStillAiControlled = aiCommandPermitted;
+			done.authorityObservationPending = authorityObservationPending;
+			done.authorityContextUnavailable = authorityContextUnavailable;
 			done.projectileLaunched = g_active.snapProjectileLaunched;
 			done.actionResult = g_active.snapActionResult;
 
@@ -5879,9 +8277,18 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			std::string publicReason;
 			if (terminal == CompanionCommandCore::CMD_INTERRUPTED)
 			{
-				publicReason = isThrowKind(g_active.kind)
-					? "Grenade throw interrupted or incomplete."
-					: "Guided launch interrupted or incomplete.";
+				if (done.authorityContextUnavailable)
+				{
+					publicReason = isThrowKind(g_active.kind)
+						? "Grenade throw interrupted: AI ownership context unavailable."
+						: "Guided launch interrupted: AI ownership context unavailable.";
+				}
+				else
+				{
+					publicReason = isThrowKind(g_active.kind)
+						? "Grenade throw interrupted or incomplete."
+						: "Guided launch interrupted or incomplete.";
+				}
 			}
 			else if (terminal == CompanionCommandCore::CMD_FAILED)
 			{
@@ -5927,17 +8334,29 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		if (isDirectedFireKind(g_active.kind))
 		{
 			BattleUnit *unit = findUnitById(battle, g_active.snapParsed.actorUnitId);
-			const CompanionTacticalAuthorityCore::TacticalAuthorityDecision authority =
-				tacticalAuthorityForActor(campaign, battle, unit, controlJson, sessionId);
-			const bool aiCommandPermitted = authority.aiCommandPermitted;
-			if (unit != 0 && !aiCommandPermitted)
+			const InFlightAuthorityResolveResult auth = resolveInFlightAuthorityForUnit(
+				campaign, battle, unit, controlPath, sessionId, controlJson, controlReadOk);
+			if (shouldDeferInFlightTerminalForAuthority(auth, game->isBusy()))
 			{
-				game->cancelCurrentAction();
+				return;
 			}
+			bool aiCommandPermitted = false;
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			applyInFlightAuthorityToCompletion(
+				auth, game->isBusy(), &aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
+			applyLatchedInFlightRevocation(game, unit, auth.aiCommandPermitted,
+				auth.state == IF_AUTH_RESOLVE_UNAVAILABLE,
+				&aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
+			// Actor loss normally precedes the busy check in the shared evaluator.
+			if (game->isBusy())
+				return;
 			CompanionCommandCore::SnapShotCompletionInput done = {};
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
 			done.actorStillAiControlled = aiCommandPermitted;
+			done.authorityObservationPending = authorityObservationPending;
+			done.authorityContextUnavailable = authorityContextUnavailable;
 			done.projectileLaunched = g_active.snapProjectileLaunched;
 			done.actionResult = g_active.snapActionResult;
 
@@ -5951,7 +8370,9 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			std::string publicReason;
 			if (terminal == CompanionCommandCore::CMD_INTERRUPTED)
 			{
-				publicReason = "Weapon fire interrupted or incomplete.";
+				publicReason = done.authorityContextUnavailable
+					? "Weapon fire interrupted: AI ownership context unavailable."
+					: "Weapon fire interrupted or incomplete.";
 			}
 			else if (terminal == CompanionCommandCore::CMD_FAILED)
 			{
@@ -6014,12 +8435,12 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		if (isHwpFireKind(g_active.kind))
 		{
 			BattleUnit *unit = findUnitById(battle, g_active.hwpFireParsed.actorUnitId);
-			const bool aiCommandPermitted =
+			bool aiCommandPermitted =
 				CompanionTacticalHwpAuthorityCore::evaluateHwpRemoteCommandAuthority(g_active.hwpFireAuthority).accepted;
-			if (unit != 0 && !aiCommandPermitted)
-			{
-				game->cancelCurrentAction();
-			}
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			applyLatchedInFlightRevocation(game, unit, aiCommandPermitted, false,
+				&aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
 			CompanionCommandCore::SnapShotCompletionInput done = {};
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
@@ -6111,13 +8532,13 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		if (isMcDirectedFireKind(g_active.kind))
 		{
 			BattleUnit *unit = findUnitById(battle, g_active.snapParsed.actorUnitId);
-			const bool aiCommandPermitted =
+			bool aiCommandPermitted =
 				CompanionTacticalMcHostileAuthorityCore::evaluateMcRemoteCommandAuthority(
 					g_active.mcFireAuthority).accepted;
-			if (unit != 0 && !aiCommandPermitted)
-			{
-				game->cancelCurrentAction();
-			}
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			applyLatchedInFlightRevocation(game, unit, aiCommandPermitted, false,
+				&aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
 			CompanionCommandCore::SnapShotCompletionInput done = {};
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
@@ -6202,13 +8623,13 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		if (isHwpGuidedLaunchKind(g_active.kind))
 		{
 			BattleUnit *unit = findUnitById(battle, g_active.hwpGuidedLaunchParsed.actorUnitId);
-			const bool aiCommandPermitted =
+			bool aiCommandPermitted =
 				CompanionTacticalHwpAuthorityCore::evaluateHwpRemoteCommandAuthority(
 					g_active.hwpGuidedLaunchAuthority).accepted;
-			if (unit != 0 && !aiCommandPermitted)
-			{
-				game->cancelCurrentAction();
-			}
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			applyLatchedInFlightRevocation(game, unit, aiCommandPermitted, false,
+				&aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
 			CompanionCommandCore::SnapShotCompletionInput done = {};
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
@@ -6401,13 +8822,21 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		if (g_active.kind == ActiveCommand::KIND_MOVE)
 		{
 			BattleUnit *unit = findUnitById(battle, g_active.moveParsed.actorUnitId);
-			const CompanionTacticalAuthorityCore::TacticalAuthorityDecision authority =
-				tacticalAuthorityForActor(campaign, battle, unit, controlJson, sessionId);
-			const bool aiCommandPermitted = authority.aiCommandPermitted;
-			if (unit != 0 && !aiCommandPermitted)
+			const InFlightAuthorityResolveResult auth = resolveInFlightAuthorityForUnit(
+				campaign, battle, unit, controlPath, sessionId, controlJson, controlReadOk);
+			if (shouldDeferInFlightTerminalForAuthority(auth, game->isBusy()))
+			{
+				return;
+			}
+			if (unit != 0 && !auth.aiCommandPermitted)
 			{
 				game->cancelCurrentAction();
 			}
+			bool aiCommandPermitted = false;
+			bool authorityObservationPending = false;
+			bool authorityContextUnavailable = false;
+			applyInFlightAuthorityToCompletion(
+				auth, game->isBusy(), &aiCommandPermitted, &authorityObservationPending, &authorityContextUnavailable);
 			CompanionCommandCore::WalkCompletionInput done = {};
 			done.requestedDest = Position(g_active.moveParsed.destX, g_active.moveParsed.destY, g_active.moveParsed.destZ);
 			done.startPos = g_active.startPos;
@@ -6415,6 +8844,8 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			done.battleBusy = game->isBusy();
 			done.actorAlive = unit != 0 && !unit->isOut();
 			done.actorStillAiControlled = aiCommandPermitted;
+			done.authorityObservationPending = authorityObservationPending;
+			done.authorityContextUnavailable = authorityContextUnavailable;
 			done.actionResult = g_active.walkActionResult;
 
 			const CompanionCommandCore::CommandLifecycleStatus terminal =
@@ -6476,16 +8907,32 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		return;
 	}
 
-	if (!shouldReadCommandInboxNow(commandPath))
-	{
-		return;
-	}
-
 	std::string commandJson;
-	if (!readTextFile(commandPath, &commandJson))
+	if (asyncPersistence && g_durable.claimActive && !g_durable.handed && !g_durable.terminalPending)
+	{
+		const auto input = readInputsAfterClaim(controlPath, sessionId);
+		if (!input)
+		{
+			return;
+		}
+		controlReadOk = input->controlPresent;
+		controlJson.swap(input->control);
+		commandJson.swap(input->inbox);
+	}
+	else if (asyncPersistence)
+	{
+		if (!g_log.ready || g_log.append || g_log.appendUncertain || g_durable.terminalPending ||
+			!pollInboxAsync(commandPath, sessionId, &commandJson))
+		{
+			return;
+		}
+	}
+	else if (!shouldReadCommandInboxNow(commandPath) || !readTextFile(commandPath, &commandJson))
 	{
 		return;
 	}
+	g_lastInboxBytes = commandJson;
+	++g_inboxObservationCountForTestHarness;
 
 	std::string inboxCommandType;
 	CompanionJsonLite::extractJsonStringField(commandJson, "command_type", &inboxCommandType);
@@ -6542,25 +8989,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, &primeParsed, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(primeParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, primeParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, primeParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, primeParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, &primeParsed, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = primeParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = primeParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = primeParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, primeParsed.actorUnitId);
@@ -6663,25 +9107,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, &reloadParsed, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(reloadParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, reloadParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, reloadParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, reloadParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, &reloadParsed, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = reloadParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = reloadParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = reloadParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, reloadParsed.actorUnitId);
@@ -6783,25 +9224,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, &unloadParsed, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(unloadParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, unloadParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, unloadParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, unloadParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, &unloadParsed, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = unloadParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = unloadParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = unloadParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, unloadParsed.actorUnitId);
@@ -6902,25 +9340,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, &invParsed, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(invParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, invParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, invParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, invParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, &invParsed, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = invParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = invParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = invParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, invParsed.actorUnitId);
@@ -7035,25 +9470,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, 0, &pickupParsed, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(pickupParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, pickupParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, pickupParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, pickupParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, &pickupParsed, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = pickupParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = pickupParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = pickupParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, pickupParsed.actorUnitId);
@@ -7176,25 +9608,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &dropParsed, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(dropParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, dropParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, dropParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, dropParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &dropParsed, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = dropParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = dropParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = dropParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, dropParsed.actorUnitId);
@@ -7312,25 +9741,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &psiParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(psiParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, psiParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, psiParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, psiParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &psiParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = psiParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = psiParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = psiParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, psiParsed.actorUnitId);
@@ -7455,26 +9881,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &psiParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(psiParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, psiParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, psiParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, psiParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &psiParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = psiParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = psiParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = psiParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, psiParsed.actorUnitId);
@@ -7599,26 +10021,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &probeParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(probeParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, probeParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, probeParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, probeParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &probeParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = probeParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = probeParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = probeParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, probeParsed.actorUnitId);
@@ -7743,26 +10161,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &meleeParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(meleeParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, meleeParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, meleeParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, meleeParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &meleeParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = meleeParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = meleeParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = meleeParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, meleeParsed.actorUnitId);
@@ -7834,6 +10248,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		}
 
 		beginInFlightCommand();
+		captureDispatchAuthoritySnapshot(controlJson, controlReadOk, authority.aiCommandPermitted);
 		g_active.kind = ActiveCommand::KIND_MELEE;
 		g_active.commandId = meleeParsed.commandId;
 		g_active.inboxDigest = inboxDigest;
@@ -7863,7 +10278,8 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			0,
 			0,
 			0,
-			0))
+			0,
+			g_active.inFlightAuthorityObsGen))
 		{
 			g_active.inFlight = false;
 			g_active.kind = ActiveCommand::KIND_NONE;
@@ -7920,25 +10336,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &medikitParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(medikitParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, medikitParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, medikitParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, medikitParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &medikitParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = medikitParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = medikitParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = medikitParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, medikitParsed.actorUnitId);
@@ -8082,25 +10495,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, &throwParsed, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(throwParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, throwParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, throwParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, throwParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, &throwParsed, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = throwParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = throwParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = throwParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, throwParsed.actorUnitId);
@@ -8158,6 +10568,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			"... actor=" + std::to_string(throwParsed.actorUnitId));
 
 		beginInFlightCommand();
+		captureDispatchAuthoritySnapshot(controlJson, controlReadOk, authority.aiCommandPermitted);
 		g_active.kind = ActiveCommand::KIND_THROW;
 		g_active.commandId = throwParsed.commandId;
 		g_active.inboxDigest = inboxDigest;
@@ -8173,7 +10584,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			actor->setActiveHand(throwParsed.activeHand);
 		}
 		std::string rejectReason;
-		if (!game->tryExecuteCompanionThrow(actor, target, weapon, &rejectReason))
+		if (!game->tryExecuteCompanionThrow(actor, target, weapon, &rejectReason, g_active.inFlightAuthorityObsGen))
 		{
 			g_active.inFlight = false;
 			g_active.kind = ActiveCommand::KIND_NONE;
@@ -8182,9 +10593,6 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			logRejectOnce(throwParsed.commandId, "THROW_START_FAILED");
 			return;
 		}
-
-		beginInFlightCommand();
-		g_active.kind = ActiveCommand::KIND_THROW;
 
 		logSnapShotStartedOnce(throwParsed.commandId, throwParsed.actorUnitId);
 		writeResultFile(resultPath, buildThrowResultJson(throwParsed, CompanionCommandCore::CMD_EXECUTING, std::string(),
@@ -8215,26 +10623,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0,
-			&guidedLaunchParsed, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(guidedLaunchParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, guidedLaunchParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, guidedLaunchParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, guidedLaunchParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, &guidedLaunchParsed, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = guidedLaunchParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = guidedLaunchParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = guidedLaunchParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, guidedLaunchParsed.actorUnitId);
@@ -8293,6 +10697,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			"... actor=" + std::to_string(guidedLaunchParsed.actorUnitId));
 
 		beginInFlightCommand();
+		captureDispatchAuthoritySnapshot(controlJson, controlReadOk, authority.aiCommandPermitted);
 		g_active.kind = ActiveCommand::KIND_GUIDED_LAUNCH;
 		g_active.commandId = guidedLaunchParsed.commandId;
 		g_active.inboxDigest = inboxDigest;
@@ -8307,7 +10712,8 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			actor->setActiveHand(guidedLaunchParsed.activeHand);
 		}
 		std::string rejectReason;
-		if (!game->tryExecuteCompanionLaunch(actor, guidedLaunchParsed.waypoints, weapon, &rejectReason))
+		if (!game->tryExecuteCompanionLaunch(actor, guidedLaunchParsed.waypoints, weapon, &rejectReason,
+			g_active.inFlightAuthorityObsGen))
 		{
 			g_active.inFlight = false;
 			g_active.kind = ActiveCommand::KIND_NONE;
@@ -8317,9 +10723,6 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			logRejectOnce(guidedLaunchParsed.commandId, "GUIDED_LAUNCH_START_FAILED");
 			return;
 		}
-
-		beginInFlightCommand();
-		g_active.kind = ActiveCommand::KIND_GUIDED_LAUNCH;
 
 		logSnapShotStartedOnce(guidedLaunchParsed.commandId, guidedLaunchParsed.actorUnitId);
 		writeResultFile(resultPath, buildGuidedLaunchResultJson(
@@ -8361,25 +10764,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, &snapParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(snapParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, snapParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, snapParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, snapParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, &snapParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = snapParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = snapParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = snapParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, snapParsed.actorUnitId);
@@ -8463,6 +10863,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		const int preAcceptFireTu = actor != 0 && weapon != 0 ? actor->getActionTUs(actionType, weapon) : -1;
 
 		beginInFlightCommand();
+		captureDispatchAuthoritySnapshot(controlJson, controlReadOk, authority.aiCommandPermitted);
 		g_active.kind = directedFireKindForCommandType(inboxCommandType);
 		g_active.commandId = snapParsed.commandId;
 		g_active.inboxDigest = inboxDigest;
@@ -8483,7 +10884,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		{
 			actor->setActiveHand(snapParsed.activeHand);
 		}
-		if (!game->tryExecuteCompanionDirectedFire(actor, target, weapon, actionType, &rejectReason))
+		if (!game->tryExecuteCompanionDirectedFire(actor, target, weapon, actionType, &rejectReason, g_active.inFlightAuthorityObsGen))
 		{
 			g_active.inFlight = false;
 			g_active.kind = ActiveCommand::KIND_NONE;
@@ -8493,9 +10894,6 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			logRejectOnce(snapParsed.commandId, startFailedCode);
 			return;
 		}
-
-		beginInFlightCommand();
-		g_active.kind = directedFireKindForCommandType(inboxCommandType);
 
 		logSnapShotStartedOnce(snapParsed.commandId, snapParsed.actorUnitId);
 		CompanionTuVisibilityCore::TuAccountingFields acceptTu;
@@ -8536,25 +10934,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, &standParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(standParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, standParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, standParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, standParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, &standParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = standParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = standParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = standParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, standParsed.actorUnitId);
@@ -8670,26 +11065,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &turnFaceParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(turnFaceParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, turnFaceParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, turnFaceParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, turnFaceParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &turnFaceParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = turnFaceParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = turnFaceParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = turnFaceParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, turnFaceParsed.actorUnitId);
@@ -8834,25 +11225,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, &kneelParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(kneelParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, kneelParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, kneelParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, kneelParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, &kneelParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = kneelParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = kneelParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = kneelParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		BattleUnit *actor = findUnitById(battle, kneelParsed.actorUnitId);
@@ -8968,25 +11356,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, &mcKneelParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcKneelParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcKneelParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcKneelParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcKneelParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, &mcKneelParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcKneelParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcKneelParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcKneelParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcKneelParsed.commandId)
@@ -9066,25 +11451,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, &mcStandParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcStandParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcStandParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcStandParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcStandParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, &mcStandParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcStandParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcStandParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcStandParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcStandParsed.commandId)
@@ -9164,26 +11546,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mcTurnParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcTurnParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcTurnParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcTurnParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcTurnParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mcTurnParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcTurnParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcTurnParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcTurnParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcTurnParsed.commandId)
@@ -9303,26 +11681,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &hwpTurnParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(hwpTurnParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, hwpTurnParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, hwpTurnParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-				duplicateDecision, hwpTurnParsed.commandId, inboxDigest, resultPath, conflictPath,
-				existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &hwpTurnParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = hwpTurnParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = hwpTurnParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = hwpTurnParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != hwpTurnParsed.commandId)
@@ -9463,26 +11837,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &hwpFireParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(hwpFireParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, hwpFireParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, hwpFireParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-				duplicateDecision, hwpFireParsed.commandId, inboxDigest, resultPath, conflictPath,
-				existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &hwpFireParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = hwpFireParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = hwpFireParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = hwpFireParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != hwpFireParsed.commandId)
@@ -9663,26 +12033,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest,
-			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &hwpGuidedParsed))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(hwpGuidedParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, hwpGuidedParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, hwpGuidedParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-				duplicateDecision, hwpGuidedParsed.commandId, inboxDigest, resultPath, conflictPath,
-				existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &hwpGuidedParsed))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = hwpGuidedParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = hwpGuidedParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = hwpGuidedParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != hwpGuidedParsed.commandId)
@@ -9849,25 +12215,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, &mcFireParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcFireParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcFireParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcFireParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcFireParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, &mcFireParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcFireParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcFireParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcFireParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcFireParsed.commandId)
@@ -10006,25 +12369,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, &mcParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-				duplicateDecision, mcParsed.commandId, inboxDigest, resultPath, conflictPath,
-				existingResultJson, &mcParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcParsed.commandId)
@@ -10138,25 +12498,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, &hwpParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(hwpParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, hwpParsed.commandId);
-
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, hwpParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-				duplicateDecision, hwpParsed.commandId, inboxDigest, resultPath, conflictPath,
-				existingResultJson, &hwpParsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = hwpParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = hwpParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = hwpParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != hwpParsed.commandId)
@@ -10253,25 +12610,22 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 		return;
 	}
 
-	std::string journalJson;
-	readTextFile(journalPath, &journalJson);
-	if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, &parsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+	// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 	{
-		logRejectOnce(parsed.commandId, "JOURNAL_MALFORMED");
-		return;
-	}
-	const bool duplicate = journalContainsCommandId(journalJson, parsed.commandId);
-
-	std::string existingResultJson;
-	readTextFile(resultPath, &existingResultJson);
-	const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-		CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-			duplicate, parsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-	if (applyDuplicateInboxDecision(
-			duplicateDecision, parsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, &parsed, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
-	{
-		return;
+		ClaimGateContext gate;
+		gate.commandId = parsed.commandId;
+		gate.inboxDigest = inboxDigest;
+		gate.commandSessionId = parsed.sessionId;
+		gate.commandType = inboxCommandType;
+		gate.turn = parsed.turn;
+		gate.liveSessionId = sessionId;
+		gate.battleInitialized = battleInitialized;
+		gate.resultPath = resultPath;
+		gate.conflictPath = conflictPath;
+		if (!acquireCommandClaim(gate))
+		{
+			return;
+		}
 	}
 
 	BattleUnit *actor = findUnitById(battle, parsed.actorUnitId);
@@ -10335,6 +12689,7 @@ void tick(BattlescapeGame *game, SavedBattleGame *battle, SavedGame *campaign, b
 	logCommandDiagnostic("accepted command_id=" + parsed.commandId.substr(0, 8) + "... actor=" + std::to_string(parsed.actorUnitId));
 
 	beginInFlightCommand();
+	captureDispatchAuthoritySnapshot(controlJson, controlReadOk, authority.aiCommandPermitted);
 		g_active.kind = ActiveCommand::KIND_MOVE;
 		g_active.commandId = parsed.commandId;
 		g_active.inboxDigest = inboxDigest;

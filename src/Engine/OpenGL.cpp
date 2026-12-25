@@ -1,6 +1,3 @@
-// Open X-Com Companion modification, 2026-11-26.
-// Keep renderer log locations relative to the engine source tree.
-#line 1 "Engine/OpenGL.cpp"
 // This file was copied from the bsnes project.
 
 // This is the license info, from ruby.hpp:

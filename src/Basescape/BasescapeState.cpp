@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-04 through 2026-11-09.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -45,6 +40,7 @@
 #include "../Engine/CompanionGithubQuotaHudOverlay.h"
 #include "../Engine/CompanionGithubQuotaHudCore.h"
 #include "../Engine/CompanionOnDemandRelayOverlay.h"
+#include "../Engine/CompanionCommandRuntime.h"
 #include "../Engine/CompanionRulesReferenceExport.h"
 #include "../Engine/CompanionBaseIntelligenceExport.h"
 #include <SDL.h>
@@ -231,6 +227,7 @@ void BasescapeState::think()
 	State::think();
 	CompanionGithubQuotaHudOverlay::tick(_txtGithubQuota);
 	CompanionOnDemandRelayOverlay::tick(&_companionRelayUi);
+	CompanionCommandRuntime::serviceWithdrawOutsideBattle();
 }
 
 /**

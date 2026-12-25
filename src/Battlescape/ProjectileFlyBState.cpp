@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-02 through 2026-11-15.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -102,6 +97,16 @@ void ProjectileFlyBState::init()
 {
 	if (_initialized) return;
 	_initialized = true;
+
+	// An origin voxel marks a later waypoint leg of a missile already in flight: it is committed and never stopped.
+	if (_originVoxel == Position(-1,-1,-1) &&
+		CompanionCommandRuntime::shouldStopRosterFire(_parent->getSave(), _action.companionFireGeneration))
+	{
+		// No launch. popState still owns cleanup, and facing was charged step by step.
+		_action.TU = 0;
+		_parent->popState();
+		return;
+	}
 
 	BattleItem *weapon = _action.weapon;
 	_projectileItem = 0;
@@ -480,12 +485,12 @@ bool ProjectileFlyBState::createNewProjectile()
 	if (_action.playerOrdered &&
 	    (_action.type == BA_SNAPSHOT || _action.type == BA_AUTOSHOT || _action.type == BA_AIMEDSHOT))
 	{
-		CompanionCommandRuntime::notifySnapShotProjectileLaunched(_unit->getId());
+		CompanionCommandRuntime::notifySnapShotProjectileLaunched(_unit->getId(), _action.companionFireGeneration);
 	}
 	if (_action.playerOrdered &&
 	    (_action.type == BA_THROW || _action.type == BA_LAUNCH))
 	{
-		CompanionCommandRuntime::notifyThrowProjectileLaunched(_unit->getId());
+		CompanionCommandRuntime::notifyThrowProjectileLaunched(_unit->getId(), _action.companionFireGeneration);
 	}
 
 	if ((_action.type == BA_THROW || _action.type == BA_LAUNCH) && !_action.playerOrdered)
@@ -553,7 +558,10 @@ void ProjectileFlyBState::think()
 		bool hasFloor = t && !t->hasNoFloor(bt);
 		bool unitCanFly = _action.actor->getMovementType() == MT_FLY;
 
-		if (_action.type == BA_AUTOSHOT
+		// A guided missile between legs keeps its native aiming pose; its explosion lowers the weapon.
+		const bool stopped = _action.type != BA_LAUNCH &&
+			CompanionCommandRuntime::shouldStopRosterFire(_parent->getSave(), _action.companionFireGeneration);
+		if (!stopped && _action.type == BA_AUTOSHOT
 			&& _action.autoShotCounter < _action.weapon->getRules()->getAutoShots()
 			&& !_action.actor->isOut()
 			&& _ammo->getAmmoQuantity() != 0
@@ -568,6 +576,13 @@ void ProjectileFlyBState::think()
 		}
 		else
 		{
+			// A prior impact may have left the gun raised for a round that will no longer fire.
+			if (stopped && _unit->getStatus() == STATUS_AIMING)
+			{
+				_unit->aim(false);
+				_unit->setCache(0);
+				_parent->getMap()->cacheUnits();
+			}
 			if (_action.cameraPosition.z != -1 && _action.waypoints.size() <= 1)
 			{
 				_parent->getMap()->getCamera()->setMapOffset(_action.cameraPosition);

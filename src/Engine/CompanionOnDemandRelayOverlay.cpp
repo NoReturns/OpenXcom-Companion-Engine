@@ -159,6 +159,25 @@ void setAutoRetrieveControlsVisible(Ui *ui, bool visible)
 	}
 }
 
+/**
+ * Rejections that tryEnqueueSend does not already log (it logs request_in_flight, relay_busy,
+ * write failures). Before RETRIEVE-FIX-02 a press outside an active battlescape left no trace,
+ * which made the 2026-12-05 Auto Retrieve cessation impossible to attribute.
+ */
+void logRetrieveRejectedIfSilent(const char *trigger, const std::string &error)
+{
+	if (error != "retrieve_not_available" && error != "invalid_action")
+	{
+		return;
+	}
+	std::ostringstream extra;
+	extra << "\"action\":\"retrieve\",\"accepted\":false,\"reject_code\":\"" << error << "\""
+	      << ",\"trigger\":\"" << (trigger != 0 ? trigger : "") << "\""
+	      << ",\"battlescape_active\":" << (CompanionAutoRetrieveCore::isBattlescapeActive() ? "true" : "false")
+	      << ",\"auto_enabled\":" << (CompanionAutoRetrieveCore::isEnabled() ? "true" : "false");
+	CompanionOnDemandRelayCore::appendRelayUiEventDiagnostic("relay_button_enqueue", extra.str());
+}
+
 bool readStatusFile(RelayStatusView *outStatus, RelayUiPhase *outPhase)
 {
 	if (outStatus == 0 || outPhase == 0)
@@ -426,11 +445,13 @@ void layoutForBattlescapeTop(Ui *ui, int screenWidth, int screenHeight)
 void enterBattlescapeSession()
 {
 	CompanionAutoRetrieveCore::enterBattlescape();
+	CompanionOnDemandRelayCore::appendRelayUiEventDiagnostic("battlescape_relay_session_entered", std::string());
 }
 
 void leaveBattlescapeSession()
 {
 	CompanionAutoRetrieveCore::leaveBattlescape();
+	CompanionOnDemandRelayCore::appendRelayUiEventDiagnostic("battlescape_relay_session_left", std::string());
 }
 
 void setControlsVisible(Ui *ui, bool visible)
@@ -592,7 +613,7 @@ void tickBattlescape(Ui *ui, SavedBattleGame *battle)
 		return;
 	}
 	CompanionAutoRetrieveCore::noteAutoRetrieveAttempt(wallNowMs);
-	onRetrievePressed();
+	onAutoRetrieveTriggered();
 }
 
 void onRelayTransactionStarted(const char *action, const std::string &requestId)
@@ -622,6 +643,7 @@ bool onRetrievePressed()
 	std::string error;
 	if (!tryEnqueueAction("retrieve", &requestId, &error))
 	{
+		logRetrieveRejectedIfSilent("manual", error);
 		return false;
 	}
 	RelayStatusView current;
@@ -633,9 +655,44 @@ bool onRetrievePressed()
 	return true;
 }
 
+bool onAutoRetrieveTriggered()
+{
+	std::string requestId;
+	std::string error;
+	if (!tryEnqueueAction("retrieve", &requestId, &error))
+	{
+		logRetrieveRejectedIfSilent("auto", error);
+		return false;
+	}
+	RelayStatusView current;
+	RelayUiPhase phase;
+	const bool haveStatus = readStatusFile(&current, &phase);
+	if (haveStatus && CompanionOnDemandRelayCore::isTerminalSnapshotMismatch(current))
+	{
+		return true;
+	}
+	// RETRIEVE-FIX-02: a routine automatic poll must not replace a displayed order outcome with
+	// "Retrieving...". The worker preserves the sticky outcome through no_new_orders and failed
+	// polls; a newly delivered order's result replaces it when it completes. Manual RETRIEVE
+	// still shows the in-flight label.
+	if (haveStatus && CompanionOnDemandRelayCore::shouldKeepOutcomeLabelForAutoPoll(current))
+	{
+		return true;
+	}
+	onRelayTransactionStarted("retrieve", requestId);
+	return true;
+}
+
 bool onAutoRetrieveTogglePressed()
 {
-	CompanionAutoRetrieveCore::setEnabled(!CompanionAutoRetrieveCore::isEnabled());
+	const bool requested = !CompanionAutoRetrieveCore::isEnabled();
+	CompanionAutoRetrieveCore::setEnabled(requested);
+	std::ostringstream extra;
+	extra << "\"requested\":" << (requested ? "true" : "false")
+	      << ",\"enabled\":" << (CompanionAutoRetrieveCore::isEnabled() ? "true" : "false")
+	      << ",\"battlescape_active\":" << (CompanionAutoRetrieveCore::isBattlescapeActive() ? "true" : "false")
+	      << ",\"interval_sec\":" << CompanionAutoRetrieveCore::intervalSec();
+	CompanionOnDemandRelayCore::appendRelayUiEventDiagnostic("auto_retrieve_toggled", extra.str());
 	return true;
 }
 

@@ -273,6 +273,8 @@ struct SnapShotCompletionInput
 	bool battleBusy;
 	bool actorAlive;
 	bool actorStillAiControlled;
+	bool authorityObservationPending;
+	bool authorityContextUnavailable;
 	bool projectileLaunched;
 	std::string actionResult;
 };
@@ -774,6 +776,10 @@ struct WalkCompletionInput
 	bool battleBusy;
 	bool actorAlive;
 	bool actorStillAiControlled;
+	/// Worker ownership observation not yet available (async path); defer terminalization.
+	bool authorityObservationPending;
+	/// Fail-closed: control could not be read or parsed; not a confirmed human reclaim.
+	bool authorityContextUnavailable;
 	std::string actionResult;
 };
 
@@ -830,6 +836,8 @@ struct MeleeCompletionInput
 	bool battleBusy;
 	bool actorAlive;
 	bool actorStillAiControlled;
+	bool authorityObservationPending;
+	bool authorityContextUnavailable;
 	bool attackResolved;
 	std::string actionResult;
 };

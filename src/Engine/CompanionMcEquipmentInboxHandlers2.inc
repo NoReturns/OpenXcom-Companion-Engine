@@ -35,24 +35,22 @@
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, &mcReloadParsed, 0, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcReloadParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcReloadParsed.commandId);
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcReloadParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcReloadParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, &mcReloadParsed, 0, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcReloadParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcReloadParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcReloadParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcReloadParsed.commandId)
@@ -136,24 +134,22 @@
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, &mcUnloadParsed, 0, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcUnloadParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcUnloadParsed.commandId);
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcUnloadParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcUnloadParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, &mcUnloadParsed, 0, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcUnloadParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcUnloadParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcUnloadParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcUnloadParsed.commandId)
@@ -236,24 +232,22 @@
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, &mcInvParsed, 0, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcInvParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcInvParsed.commandId);
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcInvParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcInvParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, &mcInvParsed, 0, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcInvParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcInvParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcInvParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcInvParsed.commandId)
@@ -348,24 +342,22 @@
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mcPickupParsed, 0, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcPickupParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcPickupParsed.commandId);
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcPickupParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcPickupParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mcPickupParsed, 0, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcPickupParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcPickupParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcPickupParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcPickupParsed.commandId)
@@ -461,24 +453,22 @@
 			return;
 		}
 
-		std::string journalJson;
-		readTextFile(journalPath, &journalJson);
-		if (rejectUnreadableCommandJournal(resultPath, journalJson, inboxDigest, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mcDropParsed, 0))
+		// Stage 4 (R03): the single pre-effect claim gate. Nothing below runs without a verified claim.
 		{
-			logRejectOnce(mcDropParsed.commandId, "JOURNAL_MALFORMED");
-			return;
-		}
-		const bool duplicate = journalContainsCommandId(journalJson, mcDropParsed.commandId);
-		std::string existingResultJson;
-		readTextFile(resultPath, &existingResultJson);
-		const CompanionCommandRuntimeSupport::DuplicateInboxDecision duplicateDecision =
-			CompanionCommandRuntimeSupport::evaluateDuplicateInboxObservation(
-				duplicate, mcDropParsed.commandId, inboxDigest, existingResultJson, g_active.inFlight);
-		if (applyDuplicateInboxDecision(
-			duplicateDecision, mcDropParsed.commandId, inboxDigest, resultPath, conflictPath,
-			existingResultJson, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, &mcDropParsed, 0))
-		{
-			return;
+			ClaimGateContext gate;
+			gate.commandId = mcDropParsed.commandId;
+			gate.inboxDigest = inboxDigest;
+			gate.commandSessionId = mcDropParsed.sessionId;
+			gate.commandType = inboxCommandType;
+			gate.turn = mcDropParsed.turn;
+			gate.liveSessionId = sessionId;
+			gate.battleInitialized = battleInitialized;
+			gate.resultPath = resultPath;
+			gate.conflictPath = conflictPath;
+			if (!acquireCommandClaim(gate))
+			{
+				return;
+			}
 		}
 
 		if (g_active.inFlight && g_active.commandId != mcDropParsed.commandId)

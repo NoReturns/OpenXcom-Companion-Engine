@@ -1,8 +1,3 @@
-/*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-02 through 2026-11-21.
- */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -76,6 +71,8 @@ struct BattleAction
 	/// Companion relay melee: native state stack + result capture (S3).
 	bool companionRelayMelee;
 	int companionRelayMeleeTargetUnitId;
+	/// Only the native states of a dispatched roster firearm, THROW, GUIDED_LAUNCH or MELEE_ATTACK order carry its generation.
+	long long companionFireGeneration = 0;
 	BattleAction() : type(BA_NONE), actor(0), weapon(0), TU(0), targeting(false), value(0), strafe(false), run(false), diff(0), autoShotCounter(0), cameraPosition(0, 0, -1), desperate(false), finalFacing(-1), finalAction(false), number(0), playerOrdered(false), reactionFire(false), companionHeadlessMelee(false), companionRelayMelee(false), companionRelayMeleeTargetUnitId(0) { }
 };
 
@@ -301,11 +298,11 @@ public:
 		BattleActionType actionType,
 		std::string *rejectReason);
 	/// Fire companion-authorized snap/auto/aimed shot through the normal projectile pipeline.
-	bool tryExecuteCompanionDirectedFire(BattleUnit *unit, Position target, BattleItem *weapon, BattleActionType actionType, std::string *rejectReason);
+	bool tryExecuteCompanionDirectedFire(BattleUnit *unit, Position target, BattleItem *weapon, BattleActionType actionType, std::string *rejectReason, long long fireGeneration = 0);
 	bool tryExecuteCompanionPrime(BattleUnit *unit, BattleItem *weapon, int fuseTimer, std::string *rejectReason);
-	bool tryExecuteCompanionThrow(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason);
+	bool tryExecuteCompanionThrow(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason, long long actionGeneration = 0);
 	/// Guided blaster-style launch through native BA_LAUNCH / ProjectileFlyBState (no manual trajectory).
-	bool tryExecuteCompanionLaunch(BattleUnit *unit, const std::vector<Position> &waypoints, BattleItem *weapon, std::string *rejectReason);
+	bool tryExecuteCompanionLaunch(BattleUnit *unit, const std::vector<Position> &waypoints, BattleItem *weapon, std::string *rejectReason, long long actionGeneration = 0);
 	/// Headless companion tests: BattlescapeGame without BattlescapeState still needs Map for projectile states.
 	void setCompanionProjectileHarnessMap(Map *map) { _companionProjectileHarnessMap = map; }
 	/// Load an explicit compatible magazine into an empty-chamber hand-held firearm (same pathway as BattleUnit::checkAmmo / inventory reload, 15 TU).
@@ -386,7 +383,8 @@ public:
 		int *tuSpentOut = 0,
 		bool *meleeHitOut = 0,
 		bool *targetUnconsciousOut = 0,
-		bool *targetKilledOut = 0);
+		bool *targetKilledOut = 0,
+		long long actionGeneration = 0);
 	/// Poll local tactical-command.json when executor enabled.
 	void tickCompanionCommand(bool battleInitialized);
 	/// F4A/F4B1: human-initiated tactical order admission (companion policy scope only).

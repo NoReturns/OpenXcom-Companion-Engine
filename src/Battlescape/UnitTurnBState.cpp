@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification date: 2026-11-08.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -28,6 +23,7 @@
 #include "../Savegame/BattleUnit.h"
 #include "../Savegame/SavedBattleGame.h"
 #include "../Engine/CompanionPerceptionLog.h"
+#include "../Engine/CompanionCommandRuntime.h"
 #include "../Mod/Mod.h"
 #include "../Engine/Sound.h"
 #include "../Engine/Options.h"
@@ -105,6 +101,14 @@ void UnitTurnBState::init()
  */
 void UnitTurnBState::think()
 {
+	if (CompanionCommandRuntime::shouldStopRosterFire(_parent->getSave(), _action.companionFireGeneration))
+	{
+		if (_unit->getStatus() == STATUS_TURNING)
+			_unit->abortTurn();
+		_parent->popState();
+		return;
+	}
+
 	const int tu = _chargeTUs ? 1 : 0;
 
 	if (_chargeTUs && _unit->getFaction() == _parent->getSave()->getSide() && _parent->getPanicHandled() && !_action.targeting && !_parent->checkReservedTU(_unit, tu))

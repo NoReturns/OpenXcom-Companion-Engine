@@ -1,3 +1,7 @@
+# UFO-B03 modified OpenXcom engine
+
+This is the game engine of OpenXcom Companion, an unofficial fan project. Players start at https://github.com/NoReturns/OpenXcomCompanion-Release. See BUILD.md, MODIFICATIONS.md and licenses/ for this version. Only stock UFO Defense is supported. The following upstream instructions describe the original project.
+
 # OpenXcom [![Workflow Status][workflow-badge]][actions-url]
 
 [workflow-badge]: https://github.com/OpenXcom/OpenXcom/workflows/ci/badge.svg
@@ -9,8 +13,6 @@ by Microprose, licensed under the GPL and written in C++ / SDL.
 
 See more info at the [website](https://openxcom.org)
 and the [wiki](https://www.ufopaedia.org/index.php/OpenXcom).
-
-This repository contains the OpenXcom engine used by [OpenXcom Companion](https://github.com/NoReturns/OpenXcomCompanion-Release). For the Windows setup, the private relay, and the matching release source, start with the Companion repository.
 
 Uses modified code from SDL\_gfx (LGPL) with permission from author.
 

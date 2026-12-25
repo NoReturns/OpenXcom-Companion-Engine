@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-02 through 2026-11-21.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -225,7 +220,10 @@ void BattlescapeGame::think()
 		_save->getUnitsFalling(),
 		_states.empty(),
 		isBusy(),
-		CompanionCommandRuntime::isMoveInFlight()))
+		CompanionCommandRuntime::isMoveInFlight(),
+		CompanionCommandRuntime::isRosterDirectedFireInFlight(_save) ||
+			CompanionCommandRuntime::isRosterThrowOrGuidedLaunchInFlight(_save) ||
+			CompanionCommandRuntime::isRosterMeleeInFlight(_save)))
 	{
 		tickCompanionCommand(true);
 	}
@@ -545,7 +543,7 @@ void BattlescapeGame::endTurn()
 			SavedGame *campaign = _save->getGeoscapeSave();
 			if (campaign != 0 && CompanionOnDemandRelayCore::companionSnapshotPathConfigured())
 			{
-				CompanionSnapshot::tryExport(_save, 0, getMod());
+				CompanionSnapshot::tryExportDeferred(_save, 0, getMod());
 			}
 		}
 		t = _save->getTileEngine()->checkForTerrainExplosions();
@@ -1175,12 +1173,12 @@ void BattlescapeGame::popState()
 	if (action.actor != 0 && action.playerOrdered &&
 	    (action.type == BA_SNAPSHOT || action.type == BA_AUTOSHOT || action.type == BA_AIMEDSHOT))
 	{
-		CompanionCommandRuntime::noteSnapShotBattleActionPop(action.actor->getId(), action.result);
+		CompanionCommandRuntime::noteSnapShotBattleActionPop(action.actor->getId(), action.result, action.companionFireGeneration);
 	}
 	if (action.actor != 0 && action.playerOrdered &&
 	    (action.type == BA_THROW || action.type == BA_LAUNCH))
 	{
-		CompanionCommandRuntime::noteThrowBattleActionPop(action.actor->getId(), action.result);
+		CompanionCommandRuntime::noteThrowBattleActionPop(action.actor->getId(), action.result, action.companionFireGeneration);
 	}
 	if (action.actor != 0 && action.playerOrdered && action.type == BA_WALK)
 	{
@@ -1188,7 +1186,7 @@ void BattlescapeGame::popState()
 	}
 	if (action.actor != 0 && action.playerOrdered && action.type == BA_HIT && action.companionRelayMelee)
 	{
-		CompanionCommandRuntime::noteMeleeBattleActionPop(action.actor->getId(), action.result);
+		CompanionCommandRuntime::noteMeleeBattleActionPop(action.actor->getId(), action.result, action.companionFireGeneration);
 	}
 
 	if (action.actor && !action.result.empty() && action.actor->getFaction() == FACTION_PLAYER
@@ -1237,6 +1235,20 @@ void BattlescapeGame::popState()
 	// handle the end of this unit's actions
 	if (action.actor && noActionsPending(action.actor))
 	{
+		if (action.companionFireGeneration && action.companionFireGeneration == _currentAction.companionFireGeneration)
+		{
+			// A launch that failed natively must not leave its route in targeting mode for the next human action.
+			// A relay melee always ends here: its targeting existed only to charge the strike's TU above.
+			if (CompanionCommandRuntime::shouldStopRosterFire(_save, action.companionFireGeneration) ||
+				(action.type == BA_LAUNCH && actionFailed) || action.type == BA_HIT)
+			{
+				_currentAction.waypoints.clear();
+				_currentAction.targeting = false;
+				_currentAction.type = BA_NONE;
+				_currentAction.companionRelayMelee = false;
+			}
+			_currentAction.companionFireGeneration = 0;
+		}
 		if (action.actor->getFaction() == FACTION_PLAYER)
 		{
 			// spend TUs of "target triggered actions" (shooting, throwing) only
@@ -1348,7 +1360,7 @@ void BattlescapeGame::popState()
 
 	if (_states.empty() && _save->getSide() == FACTION_PLAYER && !_save->getUnitsFalling() && !_save->getDebugMode())
 	{
-		CompanionSnapshot::tryExport(_save, 0, getMod());
+		CompanionSnapshot::tryExportDeferred(_save, 0, getMod());
 	}
 }
 
@@ -3588,7 +3600,8 @@ bool BattlescapeGame::tryExecuteCompanionDirectedFire(
 	Position target,
 	BattleItem *weapon,
 	BattleActionType actionType,
-	std::string *rejectReason)
+	std::string *rejectReason,
+	long long fireGeneration)
 {
 	if (!preflightCompanionDirectedFire(unit, target, weapon, actionType, rejectReason))
 	{
@@ -3610,6 +3623,7 @@ bool BattlescapeGame::tryExecuteCompanionDirectedFire(
 	_currentAction.weapon = weapon;
 	_currentAction.target = target;
 	_currentAction.TU = fireTu;
+	_currentAction.companionFireGeneration = fireGeneration;
 	_currentAction.targeting = true;
 	_currentAction.playerOrdered = true;
 	_currentAction.autoShotCounter = 0;
@@ -4854,7 +4868,7 @@ bool BattlescapeGame::tryExecuteCompanionDrop(BattleUnit *unit, BattleItem *item
 	return true;
 }
 
-bool BattlescapeGame::tryExecuteCompanionThrow(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason)
+bool BattlescapeGame::tryExecuteCompanionThrow(BattleUnit *unit, Position target, BattleItem *weapon, std::string *rejectReason, long long actionGeneration)
 {
 	if (unit == 0 || unit->isOut())
 	{
@@ -4948,6 +4962,8 @@ bool BattlescapeGame::tryExecuteCompanionThrow(BattleUnit *unit, Position target
 		return false;
 	}
 
+	// Tag only an action that will enter the native stack: popState is what retires the tag.
+	_currentAction.companionFireGeneration = actionGeneration;
 	getMap()->setCursorType(CT_NONE);
 	_parentState->getGame()->getCursor()->setVisible(false);
 	_states.push_back(new ProjectileFlyBState(this, _currentAction));
@@ -4992,7 +5008,8 @@ bool BattlescapeGame::tryExecuteCompanionLaunch(
 	BattleUnit *unit,
 	const std::vector<Position> &waypoints,
 	BattleItem *weapon,
-	std::string *rejectReason)
+	std::string *rejectReason,
+	long long actionGeneration)
 {
 	if (unit == 0 || unit->isOut())
 	{
@@ -5099,6 +5116,7 @@ bool BattlescapeGame::tryExecuteCompanionLaunch(
 	_currentAction.targeting = true;
 	_currentAction.playerOrdered = true;
 	_currentAction.target = waypoints.front();
+	_currentAction.companionFireGeneration = actionGeneration;
 	if (_parentState != 0)
 	{
 		_currentAction.cameraPosition = getMap()->getCamera()->getMapOffset();
@@ -5723,7 +5741,8 @@ bool BattlescapeGame::tryExecuteCompanionMeleeAttack(
 	int *tuSpentOut,
 	bool *meleeHitOut,
 	bool *targetUnconsciousOut,
-	bool *targetKilledOut)
+	bool *targetKilledOut,
+	long long actionGeneration)
 {
 	if (tuSpentOut != 0)
 	{
@@ -5902,6 +5921,7 @@ bool BattlescapeGame::tryExecuteCompanionMeleeAttack(
 		_currentAction.companionRelayMelee = true;
 		_currentAction.companionRelayMeleeTargetUnitId = targetUnitId;
 		_currentAction.companionHeadlessMelee = false;
+		_currentAction.companionFireGeneration = actionGeneration;
 
 		getMap()->setCursorType(CT_NONE);
 		_parentState->getGame()->getCursor()->setVisible(false);

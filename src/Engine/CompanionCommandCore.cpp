@@ -4867,6 +4867,14 @@ CommandLifecycleStatus evaluateWalkTerminalStatus(const WalkCompletionInput &inp
 	{
 		return CMD_FAILED;
 	}
+	if (input.authorityObservationPending)
+	{
+		return input.actorStillAiControlled ? CMD_EXECUTING : CMD_INTERRUPTED;
+	}
+	if (input.authorityContextUnavailable)
+	{
+		return CMD_INTERRUPTED;
+	}
 	if (!input.actorStillAiControlled)
 	{
 		return CMD_INTERRUPTED;
@@ -4948,6 +4956,12 @@ WalkStopDiagnostics resolveWalkStopDiagnostics(
 		out.publicReason = "Movement ended: actor incapacitated.";
 		return out;
 	}
+	if (input.authorityContextUnavailable)
+	{
+		out.movementStopReason = "authority_context_unavailable";
+		out.publicReason = "Movement interrupted: AI ownership context unavailable.";
+		return out;
+	}
 	if (!input.actorStillAiControlled)
 	{
 		out.movementStopReason = "authority_lost";
@@ -4990,13 +5004,24 @@ CommandLifecycleStatus evaluateSnapShotTerminalStatus(const SnapShotCompletionIn
 	{
 		return CMD_FAILED;
 	}
-	if (!input.actorStillAiControlled)
+	if (input.authorityObservationPending)
 	{
-		return CMD_INTERRUPTED;
+		return input.actorStillAiControlled ? CMD_EXECUTING : CMD_INTERRUPTED;
 	}
+	// AUDIT-10 P03-D1: a committed native shot, throw or launch keeps resolving after authority loss
+	// (stock semantics: committed rounds, TU and ammunition stand). The terminal waits until the native
+	// stack is idle so it reports the settled effect; the interruption itself is decided below.
 	if (input.battleBusy)
 	{
 		return CMD_EXECUTING;
+	}
+	if (input.authorityContextUnavailable)
+	{
+		return CMD_INTERRUPTED;
+	}
+	if (!input.actorStillAiControlled)
+	{
+		return CMD_INTERRUPTED;
 	}
 	if (!input.projectileLaunched)
 	{
@@ -5017,6 +5042,14 @@ CommandLifecycleStatus evaluateGuidedLaunchTerminalStatus(const SnapShotCompleti
 
 CommandLifecycleStatus evaluateMeleeTerminalStatus(const MeleeCompletionInput &input)
 {
+	if (input.authorityObservationPending)
+	{
+		return input.actorStillAiControlled ? CMD_EXECUTING : CMD_INTERRUPTED;
+	}
+	if (input.authorityContextUnavailable)
+	{
+		return CMD_INTERRUPTED;
+	}
 	if (!input.actorAlive || !input.actorStillAiControlled)
 	{
 		return CMD_INTERRUPTED;

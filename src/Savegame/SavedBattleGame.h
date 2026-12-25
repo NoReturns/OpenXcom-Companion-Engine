@@ -1,8 +1,3 @@
-/*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-02 through 2026-11-21.
- */
 #pragma once
 /*
  * Copyright 2010-2016 OpenXcom Developers.
@@ -41,6 +36,7 @@ class SavedGame;
 class MapDataSet;
 class Node;
 class BattlescapeState;
+class BattlescapeGame;
 class Position;
 class Pathfinding;
 class TileEngine;
@@ -218,6 +214,7 @@ public:
 	bool consumeCompanionMcHostileRepublishPending();
 	/// Ends the turn.
 	void endTurn();
+	void endTurn(BattlescapeGame &battleGame);
 	/// Sets debug mode.
 	void setDebugMode();
 	/// Gets debug mode.

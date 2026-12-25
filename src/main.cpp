@@ -23,6 +23,7 @@
 #include "Engine/Game.h"
 #include "Engine/Options.h"
 #include "Menu/StartState.h"
+#include "Engine/CompanionCommandRuntime.h"
 
 /** @mainpage
  * @author OpenXcom Developers
@@ -115,10 +116,16 @@ int main(int argc, char *argv[])
 	Options::baseXResolution = Options::displayWidth;
 	Options::baseYResolution = Options::displayHeight;
 
+	// R04-03: openxcom.log is appended from a background thread; drained on exit.
+	Logger::enableAsyncFile();
 	game = new Game(title.str());
 	State::setGamePtr(game);
+	// Companion command persistence runs on its own worker thread (Stage 4 revision 4, §19.3).
+	CompanionCommandRuntime::enablePersistenceWorker();
 	game->setState(new StartState);
 	game->run();
+	CompanionCommandRuntime::shutdownPersistenceWorker();
+	Logger::shutdownAsyncFile(1000);
 
 	// Comment this for faster exit.
 	delete game;

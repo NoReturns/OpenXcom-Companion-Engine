@@ -132,6 +132,75 @@ bool parseJsonStringArray(const std::string &json, std::string::size_type arrayS
 	return false;
 }
 
+std::string jsonEscape(const std::string &value)
+{
+	std::string out;
+	out.reserve(value.size());
+	for (std::string::size_type i = 0; i < value.size(); ++i)
+	{
+		const char ch = value[i];
+		if (ch == '"' || ch == '\\')
+		{
+			out += '\\';
+			out += ch;
+		}
+		else if (static_cast<unsigned char>(ch) < 0x20)
+		{
+			out += ' ';
+		}
+		else
+		{
+			out += ch;
+		}
+	}
+	return out;
+}
+
+/// Copies the JSON object starting at `pos` (which must be '{'), honouring strings.
+bool extractJsonObjectAt(const std::string &json, std::string::size_type pos, std::string *out)
+{
+	if (pos >= json.size() || json[pos] != '{')
+	{
+		return false;
+	}
+	int depth = 0;
+	bool inString = false;
+	for (std::string::size_type i = pos; i < json.size(); ++i)
+	{
+		const char ch = json[i];
+		if (inString)
+		{
+			if (ch == '\\')
+			{
+				++i;
+			}
+			else if (ch == '"')
+			{
+				inString = false;
+			}
+			continue;
+		}
+		if (ch == '"')
+		{
+			inString = true;
+		}
+		else if (ch == '{')
+		{
+			++depth;
+		}
+		else if (ch == '}')
+		{
+			--depth;
+			if (depth == 0)
+			{
+				*out = json.substr(pos, i - pos + 1);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 bool parseCommandJournalJson(const std::string &json, CommandJournalDocument *out)
@@ -177,6 +246,47 @@ bool parseCommandJournalJson(const std::string &json, CommandJournalDocument *ou
 		}
 	}
 	out->commandIds.swap(ids);
+	// Stage 4 additive fields. All are optional; when present they must be well formed.
+	std::string instance;
+	if (CompanionJsonLite::extractJsonStringField(json, "journal_instance", &instance))
+	{
+		out->journalInstance = instance;
+	}
+	long long claimSeq = 0;
+	if (CompanionJsonLite::extractJsonInt64Field(json, "claim_seq", &claimSeq))
+	{
+		out->claimSeq = claimSeq;
+	}
+	std::string::size_type claimPos = 0;
+	if (CompanionJsonLite::findJsonKeyValueStart(json, "last_claim", &claimPos))
+	{
+		std::string object;
+		if (!extractJsonObjectAt(json, claimPos, &object))
+		{
+			return false;
+		}
+		LastClaimRecord &claim = out->lastClaim;
+		if (!CompanionJsonLite::extractJsonStringField(object, "command_id", &claim.commandId) ||
+		    !CompanionCommandCore::isValidCommandIdFormat(claim.commandId) ||
+		    !CompanionJsonLite::extractJsonStringField(object, "phase", &claim.phase) ||
+		    !CompanionJsonLite::extractJsonInt64Field(object, "claim_seq", &claim.claimSeq))
+		{
+			return false;
+		}
+		CompanionJsonLite::extractJsonStringField(object, "session_id", &claim.sessionId);
+		CompanionJsonLite::extractJsonStringField(object, "command_type", &claim.commandType);
+		CompanionJsonLite::extractJsonStringField(object, "inbox_sha256", &claim.inboxSha256);
+		CompanionJsonLite::extractJsonStringField(object, "claimed_at", &claim.claimedAt);
+		CompanionJsonLite::extractJsonStringField(object, "result_sha256", &claim.resultSha256);
+		claim.turn = 0;
+		CompanionJsonLite::tryExtractJsonIntField(object, "turn", &claim.turn);
+		// last_claim never names an id that is not consumed.
+		if (!journalDocumentContainsCommandId(*out, claim.commandId))
+		{
+			return false;
+		}
+		out->hasLastClaim = true;
+	}
 	return true;
 }
 
@@ -195,8 +305,30 @@ std::string serializeCommandJournalJson(const CommandJournalDocument &doc)
 		}
 		json << "\n";
 	}
-	json << "  ]\n"
-	     << "}\n";
+	json << "  ]";
+	// Stage 4 additive fields come after command_ids so that older parsers, which look up the
+	// first "command_ids" key, read the same array (J1).
+	if (!doc.journalInstance.empty())
+	{
+		json << ",\n  \"journal_instance\": \"" << jsonEscape(doc.journalInstance) << "\""
+		     << ",\n  \"claim_seq\": " << doc.claimSeq;
+	}
+	if (doc.hasLastClaim)
+	{
+		const LastClaimRecord &c = doc.lastClaim;
+		json << ",\n  \"last_claim\": {"
+		     << "\"command_id\": \"" << jsonEscape(c.commandId) << "\""
+		     << ", \"session_id\": \"" << jsonEscape(c.sessionId) << "\""
+		     << ", \"command_type\": \"" << jsonEscape(c.commandType) << "\""
+		     << ", \"turn\": " << c.turn
+		     << ", \"inbox_sha256\": \"" << jsonEscape(c.inboxSha256) << "\""
+		     << ", \"claim_seq\": " << c.claimSeq
+		     << ", \"claimed_at\": \"" << jsonEscape(c.claimedAt) << "\""
+		     << ", \"phase\": \"" << jsonEscape(c.phase) << "\""
+		     << ", \"result_sha256\": \"" << jsonEscape(c.resultSha256) << "\""
+		     << "}";
+	}
+	json << "\n}\n";
 	return json.str();
 }
 

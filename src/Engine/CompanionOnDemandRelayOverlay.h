@@ -42,6 +42,7 @@ void tickBattlescape(Ui *ui, SavedBattleGame *battle = 0);
 void setControlsVisible(Ui *ui, bool visible);
 bool onRetrievePressed();
 void onRelayTransactionStarted(const char *action, const std::string &requestId);
+bool onAutoRetrieveTriggered();
 bool onAutoRetrieveTogglePressed();
 bool onAutoRetrieveIntervalLessPressed();
 bool onAutoRetrieveIntervalMorePressed();

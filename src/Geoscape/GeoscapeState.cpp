@@ -1,9 +1,4 @@
 /*
- * MODIFICATION NOTICE (GPLv3 section 5(a))
- * Open X-Com Companion modified this OpenXcom source file.
- * Recorded Companion modification dates: 2026-11-04 through 2026-11-15.
- */
-/*
  * Copyright 2010-2016 OpenXcom Developers.
  *
  * This file is part of OpenXcom.
@@ -43,6 +38,7 @@
 #include "../Engine/CompanionRulesReferenceExport.h"
 #include "../Engine/CompanionBaseIntelligenceExport.h"
 #include "../Engine/CompanionOnDemandRelayOverlay.h"
+#include "../Engine/CompanionCommandRuntime.h"
 #include "../Savegame/SavedGame.h"
 #include "../Savegame/Base.h"
 #include "../Savegame/BaseFacility.h"
@@ -582,6 +578,7 @@ void GeoscapeState::think()
 	State::think();
 
 	CompanionOnDemandRelayOverlay::tick(&_companionRelayUi);
+	CompanionCommandRuntime::serviceWithdrawOutsideBattle();
 
 	_zoomInEffectTimer->think(this, 0);
 	_zoomOutEffectTimer->think(this, 0);

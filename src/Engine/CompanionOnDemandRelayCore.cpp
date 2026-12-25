@@ -34,8 +34,6 @@ const char *BRIEFING_REQUEST_FILENAME = "briefing-request.json";
 const char *DAEMON_READY_FILENAME = ".companion-on-demand-daemon-ready.json";
 const char *DAEMON_HEALTH_FILENAME = ".companion-on-demand-daemon-health.json";
 const char *TRANSACTIONS_FILENAME = "companion-on-demand-relay-transactions.jsonl";
-const long long RELAY_OFFLINE_GRACE_MS = 2500;
-const long long DAEMON_HEALTH_STALE_MS = 4000;
 
 bool writeTextAtomically(const std::string &destPath, const std::string &content)
 {
@@ -124,6 +122,20 @@ void appendRelayButtonEnqueueDiagnostic(const std::string &relayDir, const char 
 	if (out)
 	{
 		out << json.str();
+	}
+}
+
+void appendTransactionLine(const std::string &relayDir, const std::string &jsonLine)
+{
+	if (relayDir.empty() || jsonLine.empty())
+	{
+		return;
+	}
+	const std::string path = relayDir + "/" + TRANSACTIONS_FILENAME;
+	std::ofstream out(path.c_str(), std::ios::out | std::ios::app | std::ios::binary);
+	if (out)
+	{
+		out << jsonLine << "\n";
 	}
 }
 
@@ -221,41 +233,132 @@ bool requestFileHasPendingWork(const std::string &requestPath)
 	return status == "pending";
 }
 
-bool isDaemonLocallyServing(const std::string &relayDir, long long wallNowMs, const std::string &retrieveRequestId)
+bool defaultProcessAliveProbe(int pid)
 {
-	const std::string healthPath = relayDir + "/" + DAEMON_HEALTH_FILENAME;
-	std::string healthJson;
-	if (!readTextFile(healthPath, &healthJson))
+	if (pid <= 0)
 	{
 		return false;
 	}
-	long long updatedMs = 0;
-	if (!CompanionJsonLite::extractJsonInt64Field(healthJson, "updated_at_ms", &updatedMs))
+#ifdef _WIN32
+	HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+	if (process == 0)
+	{
+		// Access denied means the process exists but belongs to someone else.
+		return GetLastError() == ERROR_ACCESS_DENIED;
+	}
+	DWORD exitCode = 0;
+	const BOOL ok = GetExitCodeProcess(process, &exitCode);
+	CloseHandle(process);
+	return ok == 0 || exitCode == STILL_ACTIVE;
+#else
+	return true;
+#endif
+}
+
+ProcessAliveProbe g_processAliveProbe = 0;
+
+bool isProcessAlive(int pid)
+{
+	return g_processAliveProbe != 0 ? g_processAliveProbe(pid) : defaultProcessAliveProbe(pid);
+}
+
+std::string escapeJsonString(const std::string &value)
+{
+	std::string out;
+	out.reserve(value.size() + 8);
+	for (std::string::size_type i = 0; i < value.size(); ++i)
+	{
+		const char c = value[i];
+		switch (c)
+		{
+		case '"': out += "\\\""; break;
+		case '\\': out += "\\\\"; break;
+		case '\n': out += "\\n"; break;
+		case '\r': out += "\\r"; break;
+		case '\t': out += "\\t"; break;
+		default:
+			if (static_cast<unsigned char>(c) < 0x20)
+			{
+				char buf[8];
+				std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+				out += buf;
+			}
+			else
+			{
+				out += c;
+			}
+		}
+	}
+	return out;
+}
+
+void appendJsonStringField(std::ostringstream &ss, const char *key, const std::string &value, bool *first)
+{
+	if (value.empty())
+	{
+		return;
+	}
+	ss << (*first ? "\n" : ",\n") << "  \"" << key << "\": \"" << escapeJsonString(value) << "\"";
+	*first = false;
+}
+
+void appendJsonIntField(std::ostringstream &ss, const char *key, long long value, bool *first)
+{
+	ss << (*first ? "\n" : ",\n") << "  \"" << key << "\": " << value;
+	*first = false;
+}
+
+/**
+ * RETRIEVE-FIX-02: an engine-side RELAY_OFFLINE for a RETRIEVE must not erase a sticky order
+ * outcome from the status file (mirrors companion-on-demand-status.cjs
+ * mergeStickyStatusWithRetrieveAttempt). The failed attempt is recorded in last_retrieve_* and the
+ * label still reports "Retrieve error" because the attempt is newer than the outcome.
+ */
+bool writeRetrieveOfflinePreservingStickyOutcome(const std::string &statusPath, const std::string &requestId,
+	const char *message, long long updatedAtMs, const char *errorCode)
+{
+	std::string existingJson;
+	if (!readTextFile(statusPath, &existingJson))
 	{
 		return false;
 	}
-	if (wallNowMs < updatedMs)
+	RelayStatusView existing;
+	if (!parseRelayStatusJson(existingJson, &existing)
+	    || existing.action != "retrieve"
+	    || !existing.terminal
+	    || existing.last_command_id.empty()
+	    || existing.last_command_status.empty())
 	{
 		return false;
 	}
-	std::string state;
-	CompanionJsonLite::extractJsonStringField(healthJson, "state", &state);
-	if (state != "ready" && state != "busy")
-	{
-		return false;
-	}
-	if (wallNowMs - updatedMs <= DAEMON_HEALTH_STALE_MS)
-	{
-		return true;
-	}
-	// A synchronous GitHub call can leave the busy heartbeat stale during a live retrieve.
-	std::string claimedId;
-	long long deadlineMs = 0;
-	return state == "busy" && !retrieveRequestId.empty()
-	    && CompanionJsonLite::extractJsonStringField(healthJson, "retrieve_request_id", &claimedId)
-	    && claimedId == retrieveRequestId
-	    && CompanionJsonLite::extractJsonInt64Field(healthJson, "retrieve_deadline_ms", &deadlineMs)
-	    && wallNowMs < deadlineMs;
+	(void)message;
+	std::string existingMessage;
+	std::string briefingRequestId;
+	CompanionJsonLite::extractJsonStringField(existingJson, "message", &existingMessage);
+	CompanionJsonLite::extractJsonStringField(existingJson, "briefing_request_id", &briefingRequestId);
+	std::ostringstream ss;
+	bool first = true;
+	ss << "{";
+	appendJsonStringField(ss, "request_id", existing.request_id, &first);
+	appendJsonStringField(ss, "action", existing.action, &first);
+	appendJsonStringField(ss, "phase", existing.phase, &first);
+	ss << (first ? "\n" : ",\n") << "  \"message\": \"" << escapeJsonString(existingMessage) << "\"";
+	first = false;
+	appendJsonIntField(ss, "updated_at_ms", existing.updated_at_ms, &first);
+	ss << ",\n  \"terminal\": true";
+	appendJsonStringField(ss, "outcome", existing.outcome, &first);
+	appendJsonStringField(ss, "error_code", existing.error_code, &first);
+	appendJsonStringField(ss, "briefing_request_id", briefingRequestId, &first);
+	appendJsonStringField(ss, "last_command_id", existing.last_command_id, &first);
+	appendJsonStringField(ss, "last_command_status", existing.last_command_status, &first);
+	appendJsonStringField(ss, "last_command_reject_code", existing.last_command_reject_code, &first);
+	appendJsonStringField(ss, "retrieve_outcome", existing.retrieve_outcome, &first);
+	appendJsonStringField(ss, "last_retrieve_request_id", requestId, &first);
+	appendJsonStringField(ss, "last_retrieve_phase", std::string("failed"), &first);
+	appendJsonIntField(ss, "last_retrieve_updated_at_ms", updatedAtMs, &first);
+	appendJsonStringField(ss, "last_retrieve_error_code", errorCode != 0 ? std::string(errorCode) : std::string(), &first);
+	ss << "\n}\n";
+	return writeTextAtomically(statusPath, ss.str());
 }
 
 #ifdef _WIN32
@@ -993,7 +1096,8 @@ bool tryFormatTerminalCommandOrderLabel(const std::string &lastCommandStatus,
 	}
 	if (lastCommandStatus == "INTERRUPTED")
 	{
-		*out = "Order interrupted";
+		// REMEDIATION-P0 Stage 4 §6.4: the uncertain terminal never reads as "interrupted".
+		*out = lastCommandRejectCode == "EXECUTION_OUTCOME_UNCERTAIN" ? "Order outcome uncertain" : "Order interrupted";
 		return true;
 	}
 	if (lastCommandStatus == "FAILED")
@@ -1028,7 +1132,8 @@ bool tryFormatRetrieveIncompleteCommandLabel(const std::string &lastCommandStatu
 	}
 	if (lastCommandStatus == "INTERRUPTED")
 	{
-		*out = "Interrupted; relay incomplete";
+		*out = lastCommandRejectCode == "EXECUTION_OUTCOME_UNCERTAIN" ? "Outcome uncertain; relay incomplete"
+			: "Interrupted; relay incomplete";
 		return true;
 	}
 	if (lastCommandStatus == "FAILED")
@@ -1306,6 +1411,138 @@ RelayControlHit relayControlHitTarget(int absX, int absY,
 	return RELAY_CONTROL_HIT_NONE;
 }
 
+DaemonServingAssessment::DaemonServingAssessment()
+	: state(DAEMON_OFFLINE), heartbeat_age_ms(-1), retrieve_claimed(false)
+{
+}
+
+void setProcessAliveProbeForTesting(ProcessAliveProbe probe)
+{
+	g_processAliveProbe = probe;
+}
+
+DaemonServingAssessment assessDaemonServing(const std::string &relayDir, long long wallNowMs,
+	const std::string &retrieveRequestId, long long requestCreatedAtMs)
+{
+	DaemonServingAssessment out;
+	const long long requestAgeMs = (requestCreatedAtMs > 0 && wallNowMs >= requestCreatedAtMs)
+	    ? wallNowMs - requestCreatedAtMs
+	    : 0;
+	const std::string healthPath = relayDir + "/" + DAEMON_HEALTH_FILENAME;
+	const std::string readyPath = relayDir + "/" + DAEMON_READY_FILENAME;
+	std::string healthJson;
+	if (!readTextFile(healthPath, &healthJson))
+	{
+		if (!fileExists(healthPath) && !fileExists(readyPath))
+		{
+			out.reason = "no_worker_markers";
+			return out;
+		}
+		// Present but unreadable (e.g. mid atomic replace), or ready without health.
+		out.state = requestAgeMs > DAEMON_HEALTH_OFFLINE_CONFIRM_MS ? DAEMON_OFFLINE : DAEMON_SUSPECT;
+		out.reason = out.state == DAEMON_OFFLINE ? "health_unreadable_confirmed" : "health_unreadable";
+		return out;
+	}
+	long long updatedMs = 0;
+	if (!CompanionJsonLite::extractJsonInt64Field(healthJson, "updated_at_ms", &updatedMs))
+	{
+		out.state = requestAgeMs > DAEMON_HEALTH_OFFLINE_CONFIRM_MS ? DAEMON_OFFLINE : DAEMON_SUSPECT;
+		out.reason = out.state == DAEMON_OFFLINE ? "health_unparseable_confirmed" : "health_unparseable";
+		return out;
+	}
+	if (wallNowMs < updatedMs)
+	{
+		out.reason = "health_from_future";
+		return out;
+	}
+	out.heartbeat_age_ms = wallNowMs - updatedMs;
+	std::string state;
+	CompanionJsonLite::extractJsonStringField(healthJson, "state", &state);
+	if (state == "stopped" || state == "exited_unexpected" || state == "startup_failed")
+	{
+		out.reason = "worker_" + state;
+		return out;
+	}
+	if (state == "busy" && !retrieveRequestId.empty())
+	{
+		std::string claimedId;
+		out.retrieve_claimed = CompanionJsonLite::extractJsonStringField(healthJson, "retrieve_request_id", &claimedId)
+		    && claimedId == retrieveRequestId;
+	}
+	const bool liveState = state == "ready" || state == "busy";
+	if (!liveState && state != "starting")
+	{
+		out.reason = state.empty() ? "worker_state_missing" : "worker_state_invalid";
+		return out;
+	}
+	if (liveState && out.heartbeat_age_ms <= DAEMON_HEALTH_STALE_MS)
+	{
+		out.state = DAEMON_SERVING;
+		out.reason = "fresh";
+		return out;
+	}
+	// Stale (or starting): only now pay for a liveness probe, so a dead worker fails fast.
+	long long pid = 0;
+	if (CompanionJsonLite::extractJsonInt64Field(healthJson, "pid", &pid) && pid > 0
+	    && !isProcessAlive(static_cast<int>(pid)))
+	{
+		out.reason = "pid_dead";
+		return out;
+	}
+	if (state == "busy" && !retrieveRequestId.empty())
+	{
+		std::string claimedId;
+		long long deadlineMs = 0;
+		if (CompanionJsonLite::extractJsonStringField(healthJson, "retrieve_request_id", &claimedId)
+		    && claimedId == retrieveRequestId
+		    && CompanionJsonLite::extractJsonInt64Field(healthJson, "retrieve_deadline_ms", &deadlineMs)
+		    && wallNowMs < deadlineMs)
+		{
+			out.state = DAEMON_SERVING;
+			out.reason = "claimed";
+			return out;
+		}
+	}
+	if (out.heartbeat_age_ms <= DAEMON_HEALTH_OFFLINE_CONFIRM_MS)
+	{
+		out.state = DAEMON_SUSPECT;
+		out.reason = liveState ? "stale_unconfirmed" : "starting";
+		return out;
+	}
+	out.reason = "stale_confirmed";
+	return out;
+}
+
+bool shouldKeepOutcomeLabelForAutoPoll(const RelayStatusView &status)
+{
+	return status.parsed
+	    && status.action == "retrieve"
+	    && status.terminal
+	    && !status.last_command_id.empty()
+	    && !status.last_command_status.empty();
+}
+
+void appendRelayUiEventDiagnostic(const char *kind, const std::string &extraJsonFields)
+{
+	if (kind == 0 || kind[0] == '\0')
+	{
+		return;
+	}
+	std::string relayDir;
+	if (!companionSnapshotPathConfigured() || !resolveRelayDir(&relayDir))
+	{
+		return;
+	}
+	std::ostringstream json;
+	json << "{\"kind\":\"" << kind << "\",\"at_ms\":" << companionWallClockMs();
+	if (!extraJsonFields.empty())
+	{
+		json << "," << extraJsonFields;
+	}
+	json << "}";
+	appendTransactionLine(relayDir, json.str());
+}
+
 bool reconcilePendingOnDemandRelay(long long wallNowMs)
 {
 	if (!companionSnapshotPathConfigured())
@@ -1362,7 +1599,6 @@ bool reconcilePendingOnDemandRelay(long long wallNowMs)
 
 	long long createdAtMs = 0;
 	CompanionJsonLite::extractJsonInt64Field(requestJson, "created_at_ms", &createdAtMs);
-	const std::string readyPath = relayDir + "/" + DAEMON_READY_FILENAME;
 	const bool withinStartupGrace = createdAtMs > 0
 	    && wallNowMs >= createdAtMs
 	    && wallNowMs - createdAtMs < RELAY_OFFLINE_GRACE_MS;
@@ -1370,28 +1606,53 @@ bool reconcilePendingOnDemandRelay(long long wallNowMs)
 	{
 		return false;
 	}
-	if (!isDaemonLocallyServing(relayDir, wallNowMs, action == "retrieve" ? requestId : std::string()))
+	std::string statusJson;
+	RelayStatusView current;
+	const bool haveStatus = readTextFile(statusPath, &statusJson) && parseRelayStatusJson(statusJson, &current);
+	const DaemonServingAssessment serving = assessDaemonServing(relayDir, wallNowMs,
+		action == "retrieve" ? requestId : std::string(), createdAtMs);
+	const char *offlineMessage = "Relay offline; start companion launcher.";
+	bool terminate = serving.state == DAEMON_OFFLINE;
+	if (!terminate && action == "retrieve" && !serving.retrieve_claimed)
 	{
-		std::string statusJson;
-		if (action == "retrieve" && readTextFile(statusPath, &statusJson))
+		// Bounded pickup: a healthy-looking worker must at least claim the RETRIEVE. (The engine
+		// itself writes a "retrieving" status at enqueue, so only the worker's busy claim counts.)
+		const long long ageMs = (createdAtMs > 0 && wallNowMs >= createdAtMs) ? wallNowMs - createdAtMs : 0;
+		if (ageMs > RETRIEVE_PICKUP_TIMEOUT_MS)
 		{
-			RelayStatusView current;
-			if (parseRelayStatusJson(statusJson, &current)
-			    && current.action == "retrieve"
-			    && current.terminal
-			    && current.phase == "completed"
-			    && current.request_id == requestId)
-			{
-				removePendingRequestFile(requestPath);
-				return true;
-			}
+			terminate = true;
+			offlineMessage = "Relay did not pick up request; check companion launcher.";
 		}
-		writeTerminalFailureStatus(statusPath, requestId, action.c_str(),
-			"Relay offline; start companion launcher.", wallNowMs, "RELAY_OFFLINE");
+	}
+	if (!terminate)
+	{
+		return false;
+	}
+	if (action == "retrieve" && haveStatus
+	    && current.action == "retrieve"
+	    && current.terminal
+	    && current.phase == "completed"
+	    && current.request_id == requestId)
+	{
 		removePendingRequestFile(requestPath);
 		return true;
 	}
-	return false;
+	{
+		std::ostringstream extra;
+		extra << "\"request_id\":\"" << escapeJsonString(requestId) << "\""
+		      << ",\"action\":\"" << escapeJsonString(action) << "\""
+		      << ",\"reason\":\"" << escapeJsonString(serving.state == DAEMON_OFFLINE ? serving.reason : std::string("pickup_timeout")) << "\""
+		      << ",\"heartbeat_age_ms\":" << serving.heartbeat_age_ms;
+		appendTransactionLine(relayDir, "{\"kind\":\"engine_relay_offline\",\"at_ms\":"
+			+ std::to_string(wallNowMs) + "," + extra.str() + "}");
+	}
+	if (action != "retrieve"
+	    || !writeRetrieveOfflinePreservingStickyOutcome(statusPath, requestId, offlineMessage, wallNowMs, "RELAY_OFFLINE"))
+	{
+		writeTerminalFailureStatus(statusPath, requestId, action.c_str(), offlineMessage, wallNowMs, "RELAY_OFFLINE");
+	}
+	removePendingRequestFile(requestPath);
+	return true;
 }
 
 } // namespace CompanionOnDemandRelayCore

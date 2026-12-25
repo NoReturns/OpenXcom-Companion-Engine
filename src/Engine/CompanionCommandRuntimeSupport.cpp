@@ -653,9 +653,16 @@ bool shouldRunCompanionCommandTickDuringThink(
 	bool unitsFalling,
 	bool battleStatesEmpty,
 	bool battleBusy,
-	bool moveInFlight)
+	bool moveInFlight,
+	bool rosterDirectedFireInFlight)
 {
 	if (moveInFlight)
+	{
+		return true;
+	}
+	// Busy only: keeps in-flight authority observations fresh through long native states. The idle
+	// path below is unchanged, and an in-flight command's tick never reaches inbox admission.
+	if (rosterDirectedFireInFlight && battleBusy)
 	{
 		return true;
 	}
